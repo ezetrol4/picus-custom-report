@@ -1,0 +1,4 @@
+requests>=2.28
+openpyxl>=3.1
+# Yalniz Excel parolasi kullanilacaksa:
+# msoffcrypto-tool>=5.0

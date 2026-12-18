@@ -1,0 +1,15 @@
+# gizli
+.env
+
+# calisirken olusanlar
+picus_ayarlar.json
+picus_imza_onbellek.json
+*_api_audit.json
+
+# rapor / musteri verisi
+*.xlsx
+*.csv
+
+# ortam
+__pycache__/
+.vscode/
