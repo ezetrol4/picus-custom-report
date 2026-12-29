@@ -1,5 +1,7 @@
 # Picus Custom Report
 
+[![Test](https://github.com/ezetrol4/picus-custom-report/actions/workflows/test.yml/badge.svg)](https://github.com/ezetrol4/picus-custom-report/actions/workflows/test.yml)
+
 Picus simülasyon sonuçlarından, ekiplerin doğrudan kullanabileceği bir Excel raporu üretir.
 Picus API'de yalnızca okuma yapar; simülasyon başlatmaz, ayar değiştirmez.
 
