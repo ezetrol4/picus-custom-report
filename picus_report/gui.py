@@ -20,8 +20,8 @@ TITLE, FONT = "Picus Custom Report", ("Segoe UI", 9)
 # İznik çinisi renkleri
 COBALT, TURQUOISE, CORAL = "#1B3F8B", "#1FA3A8", "#C8412B"
 GREEN, AMBER, GREY = "#2F7D5B", "#B45309", "#5B6475"
-BG, PALE, LINE = "#FBFAF5", "#EEF3F7", "#C9D3E3"
-BORDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nicea.png")
+BG, PALE, LINE = "#FFFFFF", "#F2F6F9", "#CBD5E1"
+PATTERN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nicea.png")
 STATUS = {"COMPLETED": "Tamamlandı", "RUNNING": "Çalışıyor", "STOPPED": "Durduruldu",
           "NOT STARTED": "Başlamadı", "SCHEDULED": "Zamanlandı",
           "WAITING FOR THE FIRST RUN": "İlk run bekleniyor"}
@@ -52,7 +52,7 @@ class App:
         root.title(TITLE)
         root.configure(bg=BG)
         scale = root.winfo_fpixels("1i") / 96        # Windows ekran ölçeği
-        w, h = int(600 * scale), int(540 * scale)
+        w, h = int(600 * scale), int(470 * scale)
         root.geometry(f"{w}x{h}+{(root.winfo_screenwidth() - w) // 2}"
                       f"+{(root.winfo_screenheight() - h) // 3}")
         root.minsize(w, h)
@@ -71,17 +71,16 @@ class App:
         style.map("TButton", background=[("active", PALE)], bordercolor=[("active", TURQUOISE)])
         style.configure("TProgressbar", background=TURQUOISE, troughcolor=PALE, thickness=8)
 
-        header = tk.Frame(root, bg=COBALT, padx=28, pady=14)
+        height = int(84 * scale)
+        header = tk.Canvas(root, bg=COBALT, height=height, highlightthickness=0)
         header.pack(fill="x")
-        tk.Label(header, text=TITLE, bg=COBALT, fg=BG, font=("Segoe UI", 15, "bold")).pack(
-            anchor="w")
-        tk.Label(header, text="Simülasyon sonuçlarından Excel raporu", bg=COBALT, fg="#CFE6EA",
-                 font=FONT).pack(anchor="w")
-        self.tile = tk.PhotoImage(file=BORDER, master=root)
-        band = tk.Canvas(root, height=self.tile.height(), highlightthickness=0)
-        band.pack(fill="x")
-        for x in range(0, root.winfo_screenwidth(), self.tile.width()):
-            band.create_image(x, 0, image=self.tile, anchor="nw")
+        self.pattern = tk.PhotoImage(file=PATTERN, master=root)
+        pattern = header.create_image(w, height // 2, image=self.pattern, anchor="e")
+        header.bind("<Configure>", lambda e: header.coords(pattern, e.width, height // 2))
+        header.create_text(28, height * 0.38, text=TITLE, fill="white", anchor="w",
+                           font=("Segoe UI", 15, "bold"))
+        header.create_text(29, height * 0.70, text="Simülasyon sonuçlarından Excel raporu",
+                           fill="#D5E3F0", anchor="w", font=FONT)
 
         footer = tk.Frame(root, bg=PALE, padx=28, pady=6)
         footer.pack(side="bottom", fill="x")

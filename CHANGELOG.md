@@ -1,5 +1,9 @@
 # Değişiklikler
 
+## 1.2.1 (2026-12-29)
+
+- Nicea görünümü sadeleşti: gradyen başlık, silik çini motifi
+
 ## 1.2.0 (2026-12-29)
 
 - İznik çinisi ve Balkan kilimi desenli yeni görünüm: Nicea
