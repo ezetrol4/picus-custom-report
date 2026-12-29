@@ -9,8 +9,10 @@ Picus simulasyon sonuclarindan Excel raporu.
 Rapor sayfalari
   Ozet               Genel sayilar ve modul ozetleri
   Execution Details  Endpoint aksiyonlarinin process'leri (komut ve cikti)
+  Karsilastirma      Onceki tamamlanan run'a gore degisenler (ekran modunda)
   <modul>            Network Infiltration, Web Application (vendor imzalari ve oneri),
-                     E-mail Infiltration, URL Filtering
+                     E-mail Infiltration (ek tipi / kategoriye gore oneri),
+                     URL Filtering, Data Exfiltration
   Zararlilar         Simulasyonun biraktigi / calistirdigi dosyalar
   Aksiyonlar         Tum aksiyonlar
 
@@ -48,8 +50,11 @@ import csv
 import datetime
 import getpass
 import io
+import itertools
 import json
+import math
 import os
+import random
 import re
 import sys
 import time
@@ -57,7 +62,9 @@ import zipfile
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+# .exe (PyInstaller) olarak calisirken ayar, .env ve sertifika dosyalari exe'nin yaninda
+HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False)
+                                      else __file__))
 csv.field_size_limit(10 ** 9)
 
 LINK_RE = re.compile(r"/simulation/(\d+)/run/(\d+)/threat/(\d+)/display/(\d+)"
@@ -140,7 +147,7 @@ def _int(v):
 
 
 def _file_col(files, key):
-    return "\n".join(f[key] for f in files if f.get(key))
+    return "\n".join(str(f[key]) for f in files if isinstance(f, dict) and f.get(key))
 
 
 def fmt_utc(ms):
@@ -201,18 +208,19 @@ def resolve_base_url(args):
 def enrich(rows, args):
     """CSV'deki her aksiyonun API detayindan dosya adlari ve hash'leri.
     Donus: ({link_anahtari: [{name, sha256, sha1, md5}]}, hatalar)"""
-    from picus_payload_export import PicusClient, PicusError
+    from picus_payload_export import PicusClient, PicusError, SSL_HELP, is_ssl_error
 
     args.base_url = resolve_base_url(args)
     client = PicusClient(args.base_url, resolve_token(args), max_rps=args.max_rps,
-                         verify=args.ca_bundle or True)
+                         verify=args.ca_bundle or None)
     try:
         client.authenticate()
     except PicusError as e:
         sys.exit(f"Picus API girisi basarisiz ({args.base_url}): token'i ve API "
                  f"adresini kontrol edin.\n  {e}")
     except Exception as e:
-        sys.exit(f"Picus API'ye baglanilamadi ({args.base_url}): {e}")
+        sys.exit(f"Picus API'ye baglanilamadi ({args.base_url}): "
+                 + (f"{SSL_HELP}\n  " if is_ssl_error(e) else "") + str(e))
     print(f"Picus API girisi OK ({args.base_url})", file=sys.stderr)
 
     keys = {}
@@ -275,76 +283,205 @@ def find_hashes(obj, acc=None):
 # --------------------------------------------------------------------------- #
 # API modu
 # --------------------------------------------------------------------------- #
-PREV_API = {"blocked": "Blocked", "unblocked": "Not Blocked", "not blocked": "Not Blocked",
-            "not_blocked": "Not Blocked"}
+PREV_API = {"blocked": "Blocked", "prevented": "Blocked",
+            "unblocked": "Not Blocked", "not blocked": "Not Blocked",
+            "not_blocked": "Not Blocked", "not prevented": "Not Blocked",
+            "not_prevented": "Not Blocked"}
+# Bilinen ama "calismadi" anlamina gelen degerler; bunlar uyari olarak raporlanmaz.
+PREV_NOT_RUN = {"", "none", "null", "not tested", "not_tested", "n/a", "na", "untested",
+                "not_run", "not run", "skipped", "cancelled", "canceled", "error", "failed",
+                "timeout", "pending", "running", "waiting"}
 
 
-def _prevention(v):
-    return PREV_API.get(str(v or "").lower(), "Not Tested")
+class Cancelled(Exception):
+    """Kullanici islemi iptal etti."""
+
+
+def _prevention(v, unknown=None):
+    """API sonucu -> Blocked / Not Blocked / Not Tested.
+    Taninmayan degerler unknown (Counter) verilirse sayilir; sessizce kaybolmaz."""
+    s = str(v if v is not None else "").strip().lower()
+    if s in PREV_API:
+        return PREV_API[s]
+    if unknown is not None and s not in PREV_NOT_RUN:
+        unknown[str(v)] += 1
+    return "Not Tested"
+
+
+def _names(v):
+    """CVE / CWE / kaynak alanlari metin, obje ya da liste olarak gelebilir -> [metin]."""
+    if v is None or v == "":
+        return []
+    if isinstance(v, (list, tuple, set)):
+        return [x for item in v for x in _names(item)]
+    if isinstance(v, dict):
+        for k in ("name", "id", "cve_id", "cve", "cwe_id", "title", "link", "url", "value"):
+            if v.get(k):
+                return [str(v[k])]
+        return []
+    return [str(v)]
+
+
+def _paged(client, path, key, limit=50, **params):
+    """Sayfali GET; sayfa sayfa listeyi dondurur (generator).
+    Toplam sayi pages.total_count ya da total_count'tan okunur; ikisi de yoksa sayfa
+    dolu geldigi surece devam edilir. offset'i dikkate almayan bir yanitta (ayni sayfa
+    tekrar gelirse) durulur."""
+    offset, prev_first = 0, object()
+    for _ in range(10000):
+        d = client.get(path, limit=limit, offset=offset, **params)
+        page = _as_list(d, key) or []
+        if not page or page[0] == prev_first:
+            return
+        yield page
+        prev_first = page[0]
+        offset += len(page)
+        total = None
+        if isinstance(d, dict):
+            pages = d.get("pages")
+            if isinstance(pages, dict):
+                total = pages.get("total_count")
+            if total is None:
+                total = d.get("total_count")
+        if (total is not None and offset >= int(total)) or \
+                (total is None and len(page) < limit):
+            return
 
 
 def list_simulations(client):
-    out, offset = [], 0
-    while True:
-        d = client.get("/v1/simulations", limit=50, offset=offset)
-        page = d.get("simulations") or []
-        out += page
-        total = (d.get("pages") or {}).get("total_count", len(out))
-        offset += len(page)
-        if not page or offset >= total:
-            return out
+    return [s for page in _paged(client, "/v1/simulations", "simulations") for s in page]
+
+
+def _run_order(r):
+    def num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+    return (num(r.get("started_at") or r.get("created_at")), num(r.get("id")))
+
+
+def sorted_runs(sim_detail):
+    """Run'lar en yeniden eskiye (API'nin sirasina guvenilmez)."""
+    runs = [r for r in (sim_detail.get("simulation_run") or []) if isinstance(r, dict)]
+    try:
+        return sorted(runs, key=_run_order, reverse=True)
+    except TypeError:                                  # karisik tipler: API sirasi
+        return runs
 
 
 def pick_run(sim_detail):
     """Son tamamlanan run; yoksa en son run; hic yoksa None."""
-    runs = sim_detail.get("simulation_run") or []
+    runs = sorted_runs(sim_detail)
     return next((r for r in runs if r.get("status") == "COMPLETED"), runs[0] if runs else None)
+
+
+def previous_run(sim_detail, run):
+    """Verilen run'dan onceki son tamamlanan run (karsilastirma icin); yoksa None."""
+    older = [r for r in sorted_runs(sim_detail)
+             if r.get("status") == "COMPLETED" and r.get("id") != run.get("id")
+             and _run_order(r) < _run_order(run)]
+    return older[0] if older else None
+
+
+def list_threats(client, sim_id, run_id):
+    return [t for page in _paged(client, f"/v1/simulations/{sim_id}/run/{run_id}/threats",
+                                 "threats") for t in page]
 
 
 def list_action_details(client, sim_id, run_id, threat_id):
     """Bir threat'in tum aksiyon detaylari: {(action_id, node_id): detay}.
     Hata olursa o ana kadar alinanlar doner; eksikler tek tek istenir."""
-    out, offset = {}, 0
+    out = {}
     try:
-        while True:
-            d = client.get(f"/v1/simulations/{sim_id}/run/{run_id}/threats/{threat_id}/actions",
-                           limit=50, offset=offset)
-            page = d.get("actions") or []
+        for page in _paged(client, f"/v1/simulations/{sim_id}/run/{run_id}/threats/"
+                                   f"{threat_id}/actions", "actions"):
             for x in page:
-                out[(x.get("action_id"), x.get("node_id"))] = x
-            offset += len(page)
-            if not page or offset >= (d.get("total_count") or 0):
-                return out
+                if isinstance(x, dict):
+                    out[(x.get("action_id"), x.get("node_id"))] = x
+    except Cancelled:
+        raise
     except Exception:
-        return out
+        pass
+    return out
 
 
-def rows_from_api(client, sim_id, run_id, scope="executed", progress=None):
+def _detail_files(detail, mbr):
+    """Aksiyonun dosyalari: [{name, sha256, md5, sha1}].
+    module_based_results.file_details yoksa (orn. e-posta ekleri baska alanda) hash
+    tasiyan tum objeler toplanir."""
+    files = [f for f in (mbr.get("file_details") or []) if isinstance(f, dict)]
+    if not files:
+        files = find_hashes(detail)
+    out, seen = [], set()
+    for f in files:
+        k = (f.get("sha256") or f.get("md5") or f.get("sha1") or "", f.get("name") or "")
+        if k not in seen:
+            seen.add(k)
+            out.append(f)
+    return out
+
+
+def _first(d, *keys):
+    for k in keys:
+        v = d.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
+def _email_meta(detail):
+    """E-posta alanlari (varsa): konu, gonderen. API'de yeri sabit olmadigindan detayda
+    aranir."""
+    found = {}
+
+    def walk(o, depth=0):
+        if depth > 5:
+            return
+        if isinstance(o, dict):
+            for name, keys in (("subject", ("email_subject", "mail_subject", "subject")),
+                               ("sender", ("sender", "from", "mail_from", "email_from",
+                                           "sender_address"))):
+                if name not in found:
+                    v = _first(o, *keys)
+                    if v:
+                        found[name] = v
+            for v in o.values():
+                walk(v, depth + 1)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v, depth + 1)
+    walk(detail)
+    return found
+
+
+def rows_from_api(client, sim_id, run_id, scope="executed", progress=None, cancel=None):
     """Run sonuclarini CSV export'uyla ayni kolon adlariyla satirlara cevirir.
     '_' ile baslayan alanlar yalnizca API'den gelir.
-    Donus: rows, hashes{key: [..]}, errors[(key, hata)], simulasyon detayi"""
+    cancel: threading.Event; set edilirse Cancelled firlatilir.
+    Donus: rows, hashes{key: [..]}, errors[(key, hata)], simulasyon detayi,
+           taninmayan sonuc degerleri {deger: adet}"""
+    def check():
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+
     sim = client.get(f"/v1/simulations/{sim_id}")
     agent = (sim.get("agent") or {}).get("name", "")
-    threats, offset = [], 0
-    while True:
-        d = client.get(f"/v1/simulations/{sim_id}/run/{run_id}/threats", limit=50,
-                       offset=offset)
-        page = d.get("threats") or []
-        threats += page
-        offset += len(page)
-        if not page or offset >= (d.get("pages") or {}).get("total_count", 0):
-            break
+    threats = list_threats(client, sim_id, run_id)
+    check()
 
     todo = [(t, a) for t in threats for o in (t.get("objectives") or [])
             for a in (o.get("actions") or [])]
     rows, hashes, errors = [], {}, []
+    unknown = collections.Counter()
     listed, listed_tid = {}, None
     for i, (t, a) in enumerate(todo, 1):
-        prev = _prevention(a.get("prevention"))
+        check()
+        prev = _prevention(a.get("prevention"), unknown)
         key = tuple(str(x) for x in (sim_id, run_id, t.get("threat_id"),
                                       t.get("threat_display_id"), a.get("action_id"),
                                       a.get("node_id")))
-        detail = {}
+        detail, detail_err = {}, ""
         if scope == "all" or prev in ("Blocked", "Not Blocked"):
             if t.get("threat_id") != listed_tid:
                 listed_tid = t.get("threat_id")
@@ -354,32 +491,49 @@ def rows_from_api(client, sim_id, run_id, scope="executed", progress=None):
                 try:
                     detail = client.get(f"/v1/simulations/{sim_id}/run/{run_id}/threats/"
                                         f"{t['threat_id']}/actions/{a['action_id']}",
-                                        node_id=a.get("node_id"))
+                                        node_id=a.get("node_id")) or {}
                 except Exception as e:
-                    errors.append((key, str(e)))
+                    detail_err = str(e)
+                    errors.append((key, detail_err))
+            if not isinstance(detail, dict):
+                detail = {}
             if detail:
                 hashes[key] = find_hashes(detail)
         mbr = detail.get("module_based_results") or {}
-        procs = [p for p in (mbr.get("process_results") or []) if p.get("command")]
+        if not isinstance(mbr, dict):
+            mbr = {}
+        procs = [p for p in (mbr.get("process_results") or [])
+                 if isinstance(p, dict) and p.get("command")]
         mitre = (detail.get("frameworks") or {}).get("mitre") or {}
+        if isinstance(mitre, list):
+            mitre = next((m for m in mitre if isinstance(m, dict)), {})
         tech_id = mitre.get("sub_technique_id") or mitre.get("technique_id") or ""
         tech = mitre.get("sub_technique") or mitre.get("technique") or ""
         refs = detail.get("references") or {}
+        if not isinstance(refs, dict):
+            refs = {}
+        vt_refs = refs.get("virus_total_reference") or []
+        if isinstance(vt_refs, dict):
+            vt_refs = [vt_refs]
         rows.append({
             "_key": key,
             "_aid": a.get("action_id"),                 # imza sorgusu internal id ile
-            "_module": detail.get("attack_module", ""),
-            "_module_id": detail.get("attack_module_id"),
-            "_category": detail.get("category") or "",
-            "_files": mbr.get("file_details") or [],
+            "_node": str(a.get("node_id") or ""),
+            "_module": detail.get("attack_module") or a.get("attack_module") or "",
+            "_module_id": detail.get("attack_module_id") or a.get("attack_module_id"),
+            "_category": str(detail.get("category") or ""),
+            "_files": _detail_files(detail, mbr),
             "_protocols": [(str(p.get("protocol") or "").upper(), _prevention(p.get("prevention")))
-                           for p in (detail.get("protocol_based_result") or [])],
-            "_vt": next((x.get("link") for x in (refs.get("virus_total_reference") or [])
-                         if x.get("link")), ""),
-            "_cves": detail.get("cves") or [],
-            "_owasp": detail.get("owasp") or "",
-            "_cwe": (refs.get("cwe_reference") or {}).get("name") or "",
-            "_sources": detail.get("sources") or [],
+                           for p in (detail.get("protocol_based_result") or [])
+                           if isinstance(p, dict)],
+            "_vt": next((x.get("link") for x in vt_refs
+                         if isinstance(x, dict) and x.get("link")), ""),
+            "_cves": _names(detail.get("cves")),
+            "_owasp": ", ".join(_names(detail.get("owasp"))),
+            "_cwe": ", ".join(_names(refs.get("cwe_reference"))),
+            "_sources": _names(detail.get("sources")),
+            "_email": _email_meta(detail) if detail else {},
+            "_detail_error": detail_err,
             "_user": detail.get("executed_user", ""),
             "_processes": [{"name": p.get("name") or f"Process {n}",
                             "command": p.get("command", ""),
@@ -402,7 +556,32 @@ def rows_from_api(client, sim_id, run_id, scope="executed", progress=None):
         })
         if progress:
             progress(i, len(todo), a.get("action_name", ""))
-    return rows, hashes, errors, sim
+
+    # Detayi alinamayan aksiyonun modulu ayni threat'in diger aksiyonlarindan alinir;
+    # boylece modul sayfasindan sessizce dusmez ("detay alinamadi" olarak gorunur).
+    by_threat = {}
+    for r in rows:
+        if r["_module_id"] or r["_module"]:
+            by_threat.setdefault(r["_key"][2], (r["_module_id"], r["_module"]))
+    for r in rows:
+        if not (r["_module_id"] or r["_module"]) and r["_key"][2] in by_threat:
+            r["_module_id"], r["_module"] = by_threat[r["_key"][2]]
+    return rows, hashes, errors, sim, dict(unknown)
+
+
+def light_results(client, sim_id, run_id):
+    """Bir run'in yalnizca aksiyon sonuclari (detay istenmez, hizlidir).
+    Donus: {(threat_id, action_id, node_id): (sonuc, threat_adi, aksiyon_adi)}"""
+    out = {}
+    for t in list_threats(client, sim_id, run_id):
+        for o in t.get("objectives") or []:
+            for a in o.get("actions") or []:
+                k = (str(t.get("threat_display_id") or t.get("threat_id") or ""),
+                     str(a.get("action_display_id") or a.get("action_id") or ""),
+                     str(a.get("node_id") or ""))
+                out[k] = (_prevention(a.get("prevention")), t.get("threat_name", ""),
+                          a.get("action_name", ""))
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -411,50 +590,91 @@ def rows_from_api(client, sim_id, run_id, scope="executed", progress=None):
 MODULE_TITLES = {1: "Network Infiltration", 2: "Windows Endpoint", 3: "Web Application",
                  4: "E-mail Infiltration", 5: "Data Exfiltration", 6: "Linux Endpoint",
                  7: "macOS Endpoint", 9: "URL Filtering", 10: "Kubernetes Endpoint"}
-NETWORK_ID, WEB_ID, EMAIL_ID, URL_ID = 1, 3, 4, 9
+NETWORK_ID, WEB_ID, EMAIL_ID, EXFIL_ID, URL_ID = 1, 3, 4, 5, 9
 SIG_MODULE_IDS = (NETWORK_ID, WEB_ID)          # vendor imzasi olan moduller
 
 
 def module_id(r):
     """Satirin attack_module_id'si; yoksa modul adindan cikarilir."""
     mid = r.get("_module_id")
-    if mid:
+    if mid and str(mid).isdigit():
         return int(mid)
-    m = (r.get("_module") or "").lower()
+    m = str(r.get("_module") or "").lower()
     # Network Infiltration API'de "File Download" adiyla gelir.
     return (NETWORK_ID if m in ("file download", "network infiltration") else
-            WEB_ID if "web" in m else EMAIL_ID if "mail" in m else URL_ID if "url" in m else 0)
+            WEB_ID if "web" in m else EMAIL_ID if "mail" in m else
+            EXFIL_ID if "exfil" in m else URL_ID if "url" in m else 0)
 
 
 def is_sig_module(r):
     return module_id(r) in SIG_MODULE_IDS
 
 
-def list_devices(client):
-    """Tenant'taki vendor cihazlari: [(id, ad)], ada gore sirali."""
-    d = client.get("/v2/mitigation/devices")
+def _as_list(d, *keys):
+    """Liste ya da {anahtar: liste} seklindeki yaniti listeye cevirir; taninmazsa None."""
+    if isinstance(d, list):
+        return d
     if isinstance(d, dict):
-        d = d.get("devices") or []
-    return sorted(((x.get("id") or x.get("device_id"), x.get("device_name", "")) for x in d),
-                  key=lambda x: x[1].lower())
+        for k in keys + ("data", "items", "results", "result"):
+            v = d.get(k)
+            if isinstance(v, list):
+                return v
+            if isinstance(v, dict):
+                inner = _as_list(v, *keys)
+                if inner is not None:
+                    return inner
+        if not d:
+            return []
+    if d is None:
+        return []
+    return None
+
+
+def list_devices(client):
+    """Tenant'taki vendor cihazlari: [(id, ad)], ada gore sirali.
+    Hata ya da taninmayan yanitta istisna firlatir (sessizce bos donmez)."""
+    raw = client.get("/v2/mitigation/devices")
+    d = _as_list(raw, "devices", "mitigation_devices")
+    if d is None:
+        raise ValueError(f"Cihaz listesi beklenmeyen formatta: {str(raw)[:200]}")
+    out = []
+    for x in d:
+        if not isinstance(x, dict):
+            continue
+        i = x.get("id") if x.get("id") is not None else x.get("device_id")
+        if i is None:
+            continue
+        out.append((i, str(x.get("device_name") or x.get("name") or i)))
+    return sorted(out, key=lambda x: x[1].lower())
+
+
+DETECT_SAMPLE = 8
 
 
 def detect_modules(client, sim_id):
     """Simulasyonun son run'indaki attack modulleri: {id: API'deki ad}.
-    Simulasyon/run detayinda modul bilgisi olmadigi icin ilk sayfadaki ilk, ortadaki
-    ve son threat'in aksiyonlarina bakilir."""
+    Threat listesinde modul bilgisi varsa oradan, yoksa tum threat'lere esit aralikla
+    yayilmis en fazla DETECT_SAMPLE threat'in aksiyon detayindan bulunur."""
     run = pick_run(client.get(f"/v1/simulations/{sim_id}"))
     if not run:
         return {}
-    th = client.get(f"/v1/simulations/{sim_id}/run/{run['id']}/threats",
-                    limit=50, offset=0).get("threats") or []
-    sample = {t["threat_id"] for t in th[:1] + th[len(th) // 2:len(th) // 2 + 1] + th[-1:]}
+    th = [t for t in list_threats(client, sim_id, run["id"]) if isinstance(t, dict)]
     mods = {}
-    for tid in sample:
-        for x in list_action_details(client, sim_id, run["id"], tid).values():
-            if x.get("attack_module_id") or x.get("attack_module"):
-                mods[module_id({"_module_id": x.get("attack_module_id"),
-                                "_module": x.get("attack_module")})] = x.get("attack_module")
+
+    def add(mid, name):
+        if mid or name:
+            mods[module_id({"_module_id": mid, "_module": name})] = name
+
+    for t in th:                                       # threat'te modul alani varsa
+        add(t.get("attack_module_id"), t.get("attack_module"))
+    if mods:
+        return mods
+    # esit aralik duzenli dizilmis threat'lerde ayni modulu tekrar tekrar yakalar;
+    # rastgele ornek (ilk ve son threat dahil) daha cok modul gorur
+    pick = th[:1] + th[-1:] + random.sample(th[1:-1], min(DETECT_SAMPLE, max(0, len(th) - 2)))
+    for t in {id(t): t for t in pick}.values():
+        for x in list_action_details(client, sim_id, run["id"], t.get("threat_id")).values():
+            add(x.get("attack_module_id"), x.get("attack_module"))
     return mods
 
 
@@ -471,8 +691,12 @@ def _load_sig_cache(path):
             d = json.load(f)
     except (OSError, ValueError):
         return {}
+    if not isinstance(d, dict):
+        return {}
     oldest = time.time() - SIG_CACHE_DAYS * 86400
-    return {k: v for k, v in d.items() if v.get("t", 0) >= oldest}
+    # "_" ile baslayanlar imza degil (orn. _window: cihaz basina son istek zamanlari)
+    return {k: v for k, v in d.items() if isinstance(v, dict) and
+            (k.startswith("_") or v.get("t", 0) >= oldest)}
 
 
 def _save_sig_cache(path, cache):
@@ -484,23 +708,219 @@ def _save_sig_cache(path, cache):
 
 
 def is_bot_block(err):
-    """Imza servisi yogun istekte HTML 'Human Verification' sayfasi (HTTP 405) doner;
-    hemen tekrar denemek ise yaramaz."""
-    return "Human Verification" in err or "HTTP 405" in err
+    """Imza servisinin onundeki AWS WAF yogun istekte HTML 'Human Verification'
+    (captcha) sayfasi ve HTTP 405 doner. Blok ~5 dakika surer, sonra kendiliginden kalkar."""
+    return "Human Verification" in err or "HTTP 405" in err or "captcha" in err.lower()
 
 
 def sig_blocked(errors):
     return any(is_bot_block(e) for _, e in errors or [])
 
 
-def fetch_signatures(client, rows, devices, progress=None, cache_path=None):
+# Imza servisinin onundeki AWS WAF limiti CIHAZ (URL) BAZINDADIR: canli olcumde ayni cihaza
+# ~0.8 istek/sn ile ~130. istekte (~160 sn) 405 geldi, ayni anda diger cihazlar 200 dondu.
+# Blok ~5 dk surer. Bu yuzden cihazlar donusumlu sorulur ve her cihaz icin kayan pencerede
+# istek sayisi esigin altinda tutulur.
+SIG_WINDOW = 300               # sn
+SIG_WINDOW_MAX = 80            # cihaz basina SIG_WINDOW icinde en fazla istek
+SIG_GLOBAL_RPS = 3.0           # tum cihazlar toplami
+BOT_WAIT = 310                 # blok yiyen cihaz bu kadar bekletilir
+BOT_MAX_BLOCKS = 3             # cihaz basina; asilirsa o cihazin kalanlari "Sorgulanamadi"
+# Imzanin hangi aksiyona ait oldugu yanitta yazmaz; aksiyonlar "kodlu" sorgularla ayrilir:
+# q sorgu varsa her aksiyon bunlardan tam 2'sinde yer alir (q'dan 2 secim = farkli kod).
+# Bir imzanin goruldugu sorgu cifti sahibini verir; 2'den fazla sorguda gorulen imza birden
+# cok aksiyonda ortaktir, o aksiyonlar ayrica cozulur. Her sorguda q-1 aksiyon bulunur;
+# sorgu basina 10 id siniri ile en buyuk kod q=11 -> 55 aksiyon / 11 sorgu (aksiyon basina
+# 0.2 istek; tek tek sormanin 5'te biri).
+SIG_BIG_GROUP = 55
+# Imzasi seyrek cihazda 10'lu "tarama" sorgusu ucuzdur (bos grup = 1 istek). Aksiyonlarin
+# bu orani imzaliysa tarama atlanip dogrudan buyuk kodlu sorguya gecilir.
+DENSE_RATIO = 0.3
+DENSE_MIN_SEEN = 20
+
+
+# Kalan sure tahmini icin aksiyon basina varsayilan istek (gercek veriden): ilk 20 aksiyon
+# bitmeden PRIOR; sonra imzasi seyrek cihaz SPARSE, yogun cihaz DENSE; ilk buyuk grup
+# bittikten sonra cihazin olculen maliyeti kullanilir.
+SIG_ETA_PRIOR = 0.4
+SIG_ETA_SPARSE = 0.12
+SIG_ETA_DENSE = 0.66
+
+
+def fmt_duration(sec):
+    sec = max(0, int(sec))
+    if sec < 90:
+        return f"~{max(5, sec // 5 * 5)} sn"
+    return f"~{round(sec / 60)} dk"
+
+
+def _sig_key(s):
+    return (f'id:{s["id"]}' if isinstance(s, dict) and s.get("id") is not None
+            else json.dumps(s, sort_keys=True, ensure_ascii=False))
+
+
+def _binary_gen(aids, known):
+    """known: aids'in birlesik (bos olmayan) sonucu. Ikiye bolerek arar."""
+    if len(aids) == 1:
+        return {aids[0]: known}
+    mid = len(aids) // 2
+    left, right = aids[:mid], aids[mid:]
+    out = {}
+    gl = yield left
+    if gl is None:
+        out.update({a: None for a in left})
+    elif gl:
+        out.update((yield from _binary_gen(left, gl)))
+    else:
+        out.update({a: [] for a in left})
+        out.update((yield from _binary_gen(right, known)))   # sol bos: sonuc tamamen sagin
+        return out
+    gr = yield right
+    if gr is None:
+        out.update({a: None for a in right})
+    elif gr:
+        out.update((yield from _binary_gen(right, gr)))
+    else:
+        out.update({a: [] for a in right})
+    return out
+
+
+def _singles_gen(aids):
+    out = {}
+    for a in aids:
+        out[a] = yield [a]
+    return out
+
+
+def _coded_gen(group):
+    """En fazla 55 aksiyon; q sorgu (q'dan 2 secim >= aksiyon sayisi)."""
+    if len(group) <= 2:
+        return (yield from _singles_gen(group))
+    q = 3
+    while q * (q - 1) // 2 < len(group):
+        q += 1
+    codes = [frozenset(c) for c in itertools.combinations(range(q), 2)][:len(group)]
+    pats = {}
+    for j in range(q):
+        sub = [a for a, cd in zip(group, codes) if j in cd]
+        got = yield sub
+        if got is None:
+            return {a: None for a in group}
+        for s in got:
+            pats.setdefault(_sig_key(s), (s, set()))[1].add(j)
+    owner = dict(zip(codes, group))
+    out, cand, amb = {a: [] for a in group}, [], {}
+    for k, (s, p) in pats.items():
+        a = owner.get(frozenset(p))
+        if a is not None:            # tam bu aksiyonun kodunda goruldu: yalniz onda var
+            out[a].append(s)
+        else:                        # ortak imza: sahipleri kodu bu sorgularin icinde olanlar
+            amb[k] = s
+            cand += [a for a, cd in zip(group, codes) if cd <= p] or list(group)
+    if amb:
+        # Adaylar 10'luk gruplarla sorulur: ortak imza donmeyen grup tek istekte elenir.
+        # Imzasi bilinen adaylar ayri gruplanir (cogunda ikinci imza yoktur).
+        cand = list(dict.fromkeys(cand))
+        for part in ([a for a in cand if out[a]], [a for a in cand if not out[a]]):
+            for i in range(0, len(part), SIG_BATCH):
+                res = yield from _resolve_gen(part[i:i + SIG_BATCH], amb)
+                for a, v in res.items():
+                    out[a] = None if v is None or out[a] is None else out[a] + v
+    return out
+
+
+def _resolve_gen(T, amb, known=None):
+    """T'deki aksiyonlarin hangisinde hangi ortak (amb) imza var? Kesin sonuc verir.
+    known: T'nin sorgu sonucundaki ortak imzalar (biliniyorsa sorgu atlanir).
+    Donus {aksiyon: [ortak imzalardan onda olanlar] | None}"""
+    if known is None:
+        got = yield T
+        if got is None:
+            return {a: None for a in T}
+        known = [s for s in got if _sig_key(s) in amb]
+    if not known:
+        return {a: [] for a in T}
+    if len(T) == 1:
+        return {T[0]: known}
+    if len(known) * 3 >= len(T):
+        # cok sayida ortak imza: ikiye bolmek tek tek sormaktan pahaliya gelir
+        res = yield from _singles_gen(T)
+        return {a: (None if v is None else [s for s in v if _sig_key(s) in amb])
+                for a, v in res.items()}
+    mid = len(T) // 2
+    left, right = T[:mid], T[mid:]
+    gl = yield left
+    if gl is None:
+        out = {a: None for a in left}
+        out.update((yield from _resolve_gen(right, amb)))
+        return out
+    kl = [s for s in gl if _sig_key(s) in amb]
+    out = yield from _resolve_gen(left, amb, kl)
+    # solda hic ortak imza yoksa hepsi sagdadir: sag icin sorgu gerekmez
+    out.update((yield from _resolve_gen(right, amb, None if kl else known)))
+    return out
+
+
+def _screen_gen(chunk):
+    """10'luk tarama: bos donerse tek istekte biter; doluysa aksiyonlara dagitilir."""
+    u = yield chunk
+    if u is None or not u:
+        return {a: (None if u is None else []) for a in chunk}
+    if len(chunk) == 1:
+        return {chunk[0]: u}
+    if len({_sig_key(s) for s in u}) == 1:                # tek imza: ikiye bolme ucuz
+        return (yield from _binary_gen(chunk, u))
+    return (yield from _coded_gen(chunk))
+
+
+def _device_gen(ids, seen, hit):
+    """Bir cihazin tum aksiyonlari. ('ask', aids) ya da ('done', {aid: sonuc}, birim) uretir
+    (birim: ilerleme cubugu icin 10'luk grup sayisi).
+    Seyrek cihaz: 10'luk tarama. Yogun cihaz: 55'lik buyuk kod (gercek veride ortak imzasi
+    cok olan cihazda bile tek tek sormaktan ucuz cikti; kucuk gruba dusmek pahaliya geldi).
+    Emniyet: kodlu sorgu bu cihazda aksiyon basina 1 istekten pahaliya geliyorsa (hemen her
+    aksiyonda ortak imza) kalanlar tek tek sorulur."""
+    i, cost_n, cost_req = 0, 0, 0
+    while i < len(ids):
+        dense = seen >= DENSE_MIN_SEEN and hit / seen >= DENSE_RATIO
+        single = cost_n >= 3 * SIG_BIG_GROUP and cost_req > 1.1 * cost_n
+        group = ids[i:i + (SIG_BATCH if single or not dense else SIG_BIG_GROUP)]
+        i += len(group)
+        gen = (_singles_gen(group) if single else
+               _coded_gen(group) if dense else _screen_gen(group))
+        val, cost = None, 0
+        try:
+            while True:
+                cost += 1
+                val = yield ("ask", gen.send(val))
+        except StopIteration as e:
+            res = e.value
+            cost -= 1                                  # son send istek uretmedi
+        if dense and not single:                       # yalniz buyuk kodlu gruplar
+            cost_n += len(group)
+            cost_req += cost
+        seen += sum(1 for v in res.values() if v is not None)
+        hit += sum(1 for v in res.values() if v)
+        yield ("done", res, (len(group) + SIG_BATCH - 1) // SIG_BATCH)
+
+
+def fetch_signatures(client, rows, devices, progress=None, cache_path=None, status=None,
+                     info=None):
     """Not Blocked aksiyonlarin cihaz bazinda imzalari.
     Donus: ({(cihaz_id, action_id): [imza] | [] (imza yok) | None (sorgulanamadi)}, hatalar)
 
-    Yanitta imzanin hangi aksiyona ait oldugu yazmaz. Aksiyonlar 10'lu gruplar halinde
-    sorulur; bos donen grubun hicbir aksiyonunda imza yoktur, dolu donen grup aksiyon
-    aksiyon tekrar sorulur. Bot korumasina takilinca sorgu durur.
-    cache_path verilirse basarili sonuclar SIG_CACHE_DAYS gun saklanir."""
+    Yanitta imzanin hangi aksiyona ait oldugu yazmaz ve bir sorgu en fazla 10 aksiyon alir.
+    Aksiyonlar 10'lu gruplar halinde sorulur; bos donen grubun hicbir aksiyonunda imza
+    yoktur. Dolu grupta imzalar kodlu sorgularla (bkz. _coded_gen) aksiyonlara dagitilir;
+    imzasi yogun cihazda tarama atlanip 55'lik gruplarla 11 sorgu kullanilir.
+
+    Cihazlar donusumlu sorulur; her cihaz icin SIG_WINDOW sn'de SIG_WINDOW_MAX istek
+    asilmaz (WAF limiti cihaz bazinda). Yine de blok (HTTP 405) gelirse yalniz o cihaz
+    BOT_WAIT sn bekletilir; BOT_MAX_BLOCKS'tan sonra o cihazin kalanlari sorgulanamadi olur.
+    status(metin): bekleme sirasinda cagrilir (iptal icin istisna atabilir).
+    info (dict): istek / blok / bekleme sayilari.
+    cache_path: basarili sonuclar SIG_CACHE_DAYS gun ve cihaz basina son istek zamanlari
+    saklanir; her gruptan sonra kaydedilir, iptal/hata olsa da alinanlar kaybolmaz."""
     action_ids = sorted({r["_aid"] for r in rows if is_sig_module(r) and r.get("_aid")
                          and r["actionPreventionResult"] == "Not Blocked"})
     cache = _load_sig_cache(cache_path) if cache_path else {}
@@ -512,43 +932,197 @@ def fetch_signatures(client, rows, devices, progress=None, cache_path=None):
                 sigs[(dev, aid)] = hit["s"]
             else:
                 todo.setdefault(dev, []).append(aid)
+    names = dict(devices)
     total = sum((len(v) + SIG_BATCH - 1) // SIG_BATCH for v in todo.values())
-    blocked = False
+    st = {"requests": 0, "blocks": 0, "wait_s": 0, "cached": len(sigs), "gave_up": False,
+          "gave_up_devices": []}
+    now = time.time()
+    win = {str(d): collections.deque(t for t in ((cache.get("_window") or {}).get(str(d)) or [])
+                                     if t > now - SIG_WINDOW) for d, _ in devices}
+    blocked_until = collections.Counter()
+    blocks = collections.Counter()
+    # blok yiyen cihazin siniri bu calisma icin dusurulur (WAF esigi tahminimizden sikiysa)
+    cap = {str(d): SIG_WINDOW_MAX for d, _ in devices}
+    gave_up = set()
+    last_req = [0.0]
+    act_done, act_req = collections.Counter(), collections.Counter()
+    done_req, act_hit = collections.Counter(), collections.Counter()
+    recent = {}                                   # cihaz -> son gruplarin agirlikli maliyeti
+    eta_req = {}                                  # cihaz -> tahmini kalan istek
 
-    def ask(dev, aids):
-        nonlocal blocked
-        if blocked:
-            return None
-        try:
-            return client.get(f"/v1/mitigation/devices/{dev}/signatures",
-                              action_ids=",".join(map(str, aids))) or []
-        except Exception as e:
-            errors.append(((dev, aids), str(e)))
-            blocked = blocked or is_bot_block(str(e))
-            return None
+    def per_action(d):
+        """Bu cihazda aksiyon basina beklenen istek. Ilk buyuk kodlu grup bitene kadar
+        cihazin imza yogunluguna gore varsayilan; sonra son gruplarin agirlikli maliyeti ile
+        varsayilanin ortasi (ortak imzalar id araliginda kumelenebildigi icin gecmis
+        gruplar gelecegi tam gostermez)."""
+        n = act_done[d]
+        if n >= SIG_BATCH * 2 + SIG_BIG_GROUP and d in recent:
+            # gercek veride en az sapan: son gruplar ile yogunluk varsayilaninin ortasi
+            prior = SIG_ETA_DENSE if act_hit[d] / n >= DENSE_RATIO else SIG_ETA_SPARSE
+            return (recent[d] + prior) / 2
+        if n >= SIG_BATCH:
+            return SIG_ETA_DENSE if act_hit[d] / n >= DENSE_RATIO else SIG_ETA_SPARSE
+        return SIG_ETA_PRIOR
 
-    done = 0
-    for dev, name in devices:
-        ids = todo.get(dev, [])
-        for i in range(0, len(ids), SIG_BATCH):
-            chunk = ids[i:i + SIG_BATCH]
-            got = ask(dev, chunk)
-            if got is not None and (not got or len(chunk) == 1):
-                for aid in chunk:
-                    sigs[(dev, aid)] = got
-            else:
-                for aid in chunk:
-                    sigs[(dev, aid)] = ask(dev, [aid])
-            done += 1
-            if progress:
-                progress(done, total, name)
+    def eta():
+        """Kalan sure (sn): her cihazin kalan istegi (o cihazda gorulen aksiyon basina istek
+        sayisiyla) ve 5 dk'lik pencere sinirina gore ne zaman gonderilebilecegi. Sinir
+        beklemeleri boylece tahmine girer."""
+        now, total_req, finish = time.time(), 0, 0.0
+        eta_req.clear()
+        for d in workers:
+            if d in gave_up:
+                continue
+            left = len(todo[d]) - act_done[d]
+            # devam eden grubun gonderilmis istekleri dusulur
+            n = max(1, math.ceil(left * per_action(d)) - (act_req[d] - done_req[d]))
+            total_req += n
+            eta_req[d] = n
+            k, c = str(d), max(1, cap[str(d)])
+            ts = [x for x in win[k] if x > now - SIG_WINDOW]
+            t = max(now, blocked_until[d])
+            for _ in range(n):
+                if len(ts) >= c:
+                    t = max(t, ts[-c] + SIG_WINDOW)
+                ts.append(t)
+                t += 1.0 / SIG_GLOBAL_RPS
+            finish = max(finish, t - now)
+        return max(finish, total_req / SIG_GLOBAL_RPS)
 
-    if cache_path:
-        now = time.time()
+    def publish_eta():
+        if info is not None:
+            info["eta_s"] = int(eta())
+            info["eta_req"] = dict(eta_req)
+
+    def say(text):
+        if status:
+            status(text)
+
+    def flush():
+        if not cache_path:
+            return
+        t = time.time()
         for (dev, aid), v in sigs.items():
             if v is not None and f"{dev}:{aid}" not in cache:
-                cache[f"{dev}:{aid}"] = {"t": now, "s": v}
+                cache[f"{dev}:{aid}"] = {"t": t, "s": v}
+        cache["_window"] = {d: [x for x in q if x > t - SIG_WINDOW] for d, q in win.items()}
         _save_sig_cache(cache_path, cache)
+
+    def sig_get(dev, aids):
+        raw = client.get(f"/v1/mitigation/devices/{dev}/signatures",
+                         action_ids=",".join(map(str, aids)))
+        got = _as_list(raw, "signatures")
+        if got is None:
+            raise ValueError(f"Imza yaniti beklenmeyen formatta: {str(raw)[:200]}")
+        return [x if isinstance(x, dict) else {"name": str(x)} for x in got]
+
+    # cihaz -> (generator, bekleyen istek)
+    workers, done = {}, [0]
+
+    def advance(dev, val):
+        """Generator'i bir sonraki istege kadar ilerletir; bitince cikarir."""
+        gen = workers[dev][0]
+        try:
+            ev = gen.send(val)
+            while ev[0] == "done":
+                for a, v in ev[1].items():
+                    sigs[(dev, a)] = v
+                act_done[dev] += len(ev[1])
+                act_hit[dev] += sum(1 for v in ev[1].values() if v)
+                r = (act_req[dev] - done_req[dev]) / max(1, len(ev[1]))
+                recent[dev] = r if dev not in recent else 0.5 * recent[dev] + 0.5 * r
+                done_req[dev] = act_req[dev]          # simdiye kadarki istekler bu gruplara ait
+                done[0] = min(total, done[0] + ev[2])
+                flush()
+                publish_eta()
+                if progress:
+                    progress(done[0], total, names.get(dev, str(dev)))
+                ev = gen.send(None)
+            workers[dev] = (gen, ev[1])
+        except StopIteration:
+            del workers[dev]
+
+    for dev, _ in devices:
+        ids = todo.get(dev, [])
+        if not ids:
+            continue
+        known = [sigs[(dev, a)] for a in action_ids if sigs.get((dev, a)) is not None]
+        workers[dev] = (_device_gen(ids, len(known), sum(1 for v in known if v)), None)
+        advance(dev, None)
+
+    order = [d for d, _ in devices]
+    rr = 0
+    t_start = time.time()
+    try:
+        while workers:
+            t = time.time()
+            for q in win.values():
+                while q and q[0] <= t - SIG_WINDOW:
+                    q.popleft()
+            ready = [d for d in order if d in workers and
+                     (d in gave_up or (blocked_until[d] <= t and
+                                       len(win[str(d)]) < cap[str(d)]))]
+            if not ready:
+                nxt = min(max(blocked_until[d], (win[str(d)][0] + SIG_WINDOW)
+                              if len(win[str(d)]) >= cap[str(d)] else 0)
+                          for d in workers)
+                wait = max(1, int(nxt - t))
+                blocked = [names.get(d, str(d)) for d in workers if blocked_until[d] > t]
+                publish_eta()
+                left = fmt_duration(eta())
+                say(("Picus imza servisi koruması: " + ", ".join(blocked) + " bekletiliyor"
+                     if blocked else
+                     "Picus imza servisi sınırı: " +
+                     ", ".join(names.get(d, str(d)) for d in workers if d not in gave_up) +
+                     f" için sıradaki sorgu ~{wait} sn sonra") + f"\nTahmini kalan: {left}")
+                time.sleep(min(wait, 1))
+                st["wait_s"] += 1
+                continue
+            # donusumlu secim
+            ready.sort(key=lambda d: (order.index(d) - rr) % len(order))
+            dev = ready[0]
+            rr = (order.index(dev) + 1) % len(order)
+            aids = workers[dev][1]
+            if dev in gave_up:
+                advance(dev, None)
+                continue
+            gap = 1.0 / SIG_GLOBAL_RPS - (time.monotonic() - last_req[0])
+            if gap > 0:
+                time.sleep(gap)
+            last_req[0] = time.monotonic()
+            win[str(dev)].append(time.time())
+            st["requests"] += 1
+            act_req[dev] += 1
+            try:
+                got = sig_get(dev, aids)
+            except Cancelled:
+                raise
+            except Exception as e:
+                err = str(e)
+                if is_bot_block(err):
+                    blocks[dev] += 1
+                    st["blocks"] += 1
+                    k = str(dev)
+                    cap[k] = max(5, int(min(cap[k], len(win[k])) * 0.6))
+                    if blocks[dev] > BOT_MAX_BLOCKS:
+                        gave_up.add(dev)
+                        st["gave_up"] = True
+                        st["gave_up_devices"].append(names.get(dev, str(dev)))
+                        errors.append(((dev, aids), "HTTP 405 Human Verification (blok "
+                                                    "kalkmadı, bu cihazın sorgusu durdu)"))
+                        advance(dev, None)
+                    else:
+                        blocked_until[dev] = time.time() + BOT_WAIT
+                    continue                     # ayni istek blok bitince tekrar
+                errors.append(((dev, aids), err))
+                got = None
+            advance(dev, got)
+    finally:
+        flush()
+        st["eta_s"] = 0
+        st["seconds"] = int(time.time() - t_start)
+        if info is not None:
+            info.update(st)
     return sigs, errors
 
 
@@ -559,23 +1133,30 @@ PAGE_WIDTHS = {"Sonuç": 13, "Threat ID": 9, "Threat": 36, "Severity": 9, "Actio
                "Aksiyon": 44, "Protokol Sonuçları": 20, "Dosya Adı": 34, "SHA256": 66,
                "MD5": 34, "SHA1": 42, "Öneri": 60, "VirusTotal": 16, "Başlangıç (UTC)": 20,
                "OWASP": 22, "CWE": 10, "CVE": 16, "Açıklama": 60, "Kaynak": 40,
-               "Kategori": 24, "Ek / Dosya Adı": 34, "URL": 50, "Domain": 30}
+               "Kategori": 24, "Ek / Dosya Adı": 34, "URL": 50, "Domain": 30,
+               "Ek Tipi": 24, "Uyarı": 32, "Konu": 36, "Gönderen": 28, "MITRE Teknik": 30,
+               "Değişim": 30, "Önceki Sonuç": 13}
 
 
 def _protocol_text(protocols):
     return "\n".join(f"{p}: {v}" if p else v for p, v in protocols)
 
 
-def sig_records(rows, sigs, devices, devices_selected, mod_id):
+def sig_records(rows, sigs, devices, devices_selected, mod_id, sig_note=""):
     """Network Infiltration / Web Application sayfasi.
     Her calismis aksiyon bir satir; cihaz basina imza kolonu ve oneri.
     devices_selected=False ise musteri cihaz secmemistir: yalnizca imzasi bulunan
-    vendor'lar kolon olur ve oneri buna gore yazilir."""
+    vendor'lar kolon olur ve oneri buna gore yazilir. Sorgulanamayan vendor'lar
+    "imza yok" sayilmaz.
+    sig_note: imza hic sorgulanamadiysa nedeni (orn. cihaz listesi alinamadi)."""
     web = mod_id == WEB_ID
     acts = [r for r in rows if module_id(r) == mod_id and executed(r)]
+    all_devs = list(devices)
     if not devices_selected:
-        devices = [d for d in devices if any(sigs.get((d[0], r["_aid"])) for r in acts)]
-    dev_cols = [f"{name} İmzası" for _, name in devices]
+        devices = [d for d in all_devs if any(sigs.get((d[0], r["_aid"])) for r in acts)]
+    col_of = {dev: f"{name} İmzası" for dev, name in devices}
+    dev_cols = list(col_of.values())
+    no_info = sig_note or "Güvenlik cihazı listesi Picus'tan alınamadı → imza bilgisi yok."
     detail_cols = (["OWASP", "CWE", "CVE", "Açıklama", "Protokol Sonuçları"] if web else
                    ["Protokol Sonuçları", "Dosya Adı", "SHA256", "MD5", "SHA1"])
     headers = (["Sonuç", "Threat ID", "Threat", "Severity", "Action ID", "Aksiyon"] +
@@ -586,30 +1167,36 @@ def sig_records(rows, sigs, devices, devices_selected, mod_id):
     for r in acts:
         res = r["actionPreventionResult"]
         have, missing, unknown, rec = [], [], [], {}
-        for (dev, name), col in zip(devices, dev_cols):
+        for dev, name in all_devs:
+            col = col_of.get(dev)
             if res == "Blocked":                    # engellenenler icin imza sorulmaz
-                rec[col] = "—"
+                if col:
+                    rec[col] = "ENGELLENDİ"
                 continue
             got = sigs.get((dev, r["_aid"]))
             if got is None:
                 unknown.append(name)
-                rec[col] = "Sorgulanamadı"
+                txt = "Sorgulanamadı"
             elif got:
                 have.append(name)
-                rec[col] = "\n".join(f'{x.get("signature_id", "")} - {x.get("name", "")}'
-                                     for x in got)
+                txt = "\n".join(f'{x.get("signature_id", "")} - {x.get("name", "")}'
+                                for x in got)
             else:
                 missing.append(name)
-                rec[col] = "İMZA YOK"
+                txt = "İMZA YOK"
+            if col:
+                rec[col] = txt
         prot = r.get("_protocols") or []
-        nosig = bool(missing) if devices_selected else not have
+        # sorgulanamayan vendor varken "hicbir vendor'da imza yok" denemez
+        nosig = (bool(missing) if devices_selected else
+                 bool(all_devs) and not have and not unknown)
 
         if res == "Blocked":
             advice = "Engellendi."
         else:
-            parts = []
-            if not devices and devices_selected:
-                parts.append("Güvenlik cihazı seçilmedi / imza bilgisi alınamadı.")
+            parts = [DETAIL_ERR_NOTE] if r.get("_detail_error") else []
+            if not all_devs:
+                parts.append(no_info)
             elif devices_selected:
                 if missing:
                     parts.append(f'{", ".join(missing)}: {ADVICE_CASE}')
@@ -619,11 +1206,14 @@ def sig_records(rows, sigs, devices, devices_selected, mod_id):
                 parts.append(f'İmzası olan vendor: {", ".join(have)}. Kullanılan cihaz '
                              f'bunlardan biriyse {ADVICE_CFG} Değilse üreticiye case '
                              f'açılıp signature güncellenmesi talep edilmeli.')
-            else:
+            elif not unknown:
                 parts.append("Hiçbir vendor'da imza yok → kullanılan güvenlik cihazının "
                              "üreticisine case açılıp signature güncellenmesi talep edilmeli.")
             if unknown:
-                parts.append(f'{", ".join(unknown)}: imza bilgisi alınamadı.')
+                who = (", ".join(unknown) if devices_selected or len(unknown) <= 5
+                       else f"{len(unknown)} vendor")
+                parts.append(f"{who}: imza bilgisi alınamadı (birkaç dakika sonra raporu "
+                             f"tekrar çıkartın).")
             nb = [p for p, v in prot if v == "Not Blocked"]
             bl = [p for p, v in prot if v == "Blocked"]
             if nb and bl:
@@ -632,7 +1222,7 @@ def sig_records(rows, sigs, devices, devices_selected, mod_id):
                              + (" → SSL/TLS inspection kontrol edilmeli." if ssl else "."))
             advice = "\n".join(parts)
             st["nb"] += 1
-            st["unknown"] += bool(unknown)
+            st["unknown"] += bool(unknown) or not all_devs
             st["nosig"] += nosig
             st["sig_nb"] += bool(have)
 
@@ -661,6 +1251,8 @@ def sig_records(rows, sigs, devices, devices_selected, mod_id):
                ("İmza var ama engellenmedi → konfigürasyon", stats["sig_nb"]),
                ("Seçili cihazlar" if devices_selected else "İmzası bulunan vendor'lar",
                 ", ".join(n for _, n in devices) or "-")]
+    if not all_devs:
+        summary.append(("Vendor imzaları", no_info))
     if stats["unknown"]:
         summary.append(("İmza bilgisi alınamadı (tekrar deneyin)", stats["unknown"]))
     title = MODULE_TITLES[mod_id]
@@ -687,47 +1279,283 @@ def _sorted(recs):
                                        str(x["Aksiyon"])))
 
 
+DETAIL_ERR_NOTE = ("Aksiyon detayı Picus API'den alınamadı; dosya / hash / imza bilgisi "
+                   "eksik olabilir (raporu tekrar çıkartın).")
+
+
+# E-posta ek tipleri: (grup, uzantilar, oneri). Sira = risk sirasi.
+MAIL_GROUPS = [
+    ("Çalıştırılabilir / Script",
+     {"exe", "dll", "scr", "com", "pif", "cpl", "msi", "msc", "msp", "js", "jse", "vbs", "vbe",
+      "wsf", "wsh", "hta", "ps1", "psm1", "bat", "cmd", "jar", "reg", "lnk", "url", "appx",
+      "msix", "appinstaller", "chm", "application", "xll", "sct", "inf", "scf", "gadget"},
+     "Çalıştırılabilir / script ekin e-postayla gelmesi için iş ihtiyacı yoktur → SEG'de "
+     "uzantıya ve gerçek dosya tipine (MIME / magic byte) göre engellenmeli."),
+    ("Disk imajı", {"iso", "img", "vhd", "vhdx", "udf"},
+     "Disk imajı ekleri Mark-of-the-Web korumasını atlatmak için kullanılır → SEG'de "
+     "engellenmeli; GPO ile imaj dosyalarının çift tıkla bağlanması kısıtlanabilir."),
+    ("OneNote", {"one", "onepkg"},
+     "OneNote ekleri içine gömülü script / exe taşıyabilir → SEG'de engellenmeli ya da "
+     "sandbox'a gönderilmeli."),
+    ("HTML / SVG", {"htm", "html", "shtml", "xhtml", "svg", "mht", "mhtml"},
+     "HTML / SVG ekleri HTML smuggling ve kimlik avı sayfası için kullanılır → sandbox "
+     "analizinden geçirilmeli ya da engellenmeli."),
+    ("Makro içerebilen Office",
+     {"docm", "dotm", "xlsm", "xltm", "xlsb", "xlam", "pptm", "potm", "ppam", "ppsm", "sldm",
+      "doc", "dot", "xls", "xlt", "ppt", "pps", "pot"},
+     "Makro içerebilen Office eki → SEG'de sandbox'a gönderilmeli ya da karantinaya "
+     "alınmalı; GPO 'Block macros from running in Office files from the Internet' açık "
+     "olmalı; Defender kullanılıyorsa ASR 'Office uygulamalarının alt process "
+     "oluşturmasını engelle' kuralı etkinleştirilmeli."),
+    ("Arşiv", {"zip", "rar", "7z", "gz", "tgz", "tar", "cab", "ace", "arj", "bz2", "xz", "z",
+               "lzh", "r00", "zipx"},
+     "Arşiv eki → SEG'de arşiv içi (iç içe) tarama açık olmalı; açılamayan / şifreli "
+     "arşivler karantinaya alınmalı."),
+    ("PDF", {"pdf"},
+     "PDF eki → içindeki link ve JavaScript için sandbox ve URL rewrite (tıklama anında "
+     "kontrol) açık olmalı."),
+    ("Office / RTF", {"docx", "dotx", "xlsx", "xltx", "pptx", "potx", "ppsx", "rtf", "odt",
+                      "ods", "odp"},
+     "Office / RTF eki exploit ya da OLE nesnesi içerebilir → sandbox analizi açık olmalı, "
+     "Office yamaları güncel olmalı."),
+]
+MAIL_EXT = {e: (i, g, adv) for i, (g, es, adv) in enumerate(MAIL_GROUPS) for e in es}
+DOC_EXTS = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "jpg", "jpeg", "png",
+            "rtf", "csv"}
+
+
+def _mail_attachment(name):
+    """Ek adi -> (risk sirasi, grup, oneri, uyarilar)."""
+    base = re.split(r"[\\/]", name or "")[-1]
+    warns = []
+    if "\u202e" in base:
+        warns.append("Sağdan sola (RTLO) karakterli ad: uzantı gizleniyor")
+        base = base.replace("\u202e", "")
+    parts = base.lower().split(".")
+    ext = parts[-1] if len(parts) > 1 else ""
+    rank, group, adv = MAIL_EXT.get(ext, (len(MAIL_GROUPS), "Diğer" if ext else "", ""))
+    if len(parts) > 2 and parts[-2] in DOC_EXTS and rank == 0:
+        warns.append(f"Çift uzantı (.{parts[-2]}.{ext}): kullanıcıyı yanıltmaya yönelik")
+    return rank, group, adv, warns
+
+
 def email_records(rows):
-    """E-mail Infiltration: zararli ek (Malicious Code) ya da exploit iceren e-posta
-    (Vulnerability Exploitation). Alanlar Network Infiltration ile ayni yapidadir."""
-    recs, nb = [], 0
+    """E-mail Infiltration: zararli ek (Malicious Code), exploit iceren e-posta
+    (Vulnerability Exploitation) ya da kimlik avi. Oneriler ek tipine, kategoriye ve
+    CVE'ye gore yazilir."""
+    recs, st, by_group = [], collections.Counter(), collections.Counter()
     for r in rows:
         if module_id(r) != EMAIL_ID or not executed(r):
             continue
         files = r.get("_files") or []
-        exts = sorted({os.path.splitext(f.get("name") or "")[1].lower()
-                       for f in files if os.path.splitext(f.get("name") or "")[1]})
+        infos = [_mail_attachment(f.get("name") or "") for f in files]
+        groups = sorted({(i[0], i[1]) for i in infos if i[1]})
+        warns = list(dict.fromkeys(w for i in infos for w in i[3]))
         cves = r.get("_cves") or []
+        cat = (r.get("_category") or "").lower()
+        meta = r.get("_email") or {}
+        nb = r["actionPreventionResult"] == "Not Blocked"
+        if not nb:
+            advice = "Engellendi."
+        else:
+            st["nb"] += 1
+            parts = []
+            if r.get("_detail_error"):
+                parts.append(DETAIL_ERR_NOTE)
+            parts.append("E-posta güvenlik geçidinden (SEG) geçti → AV / sandbox politikası "
+                         "kontrol edilmeli.")
+            for adv in dict.fromkeys(i[2] for i in sorted(infos) if i[2]):
+                parts.append(adv)
+            for w in warns:
+                parts.append(f"{w} → SEG'de bu tip adlar engellenmeli.")
+            if files and any(f.get("sha256") or f.get("md5") or f.get("sha1") for f in files):
+                st["ioc"] += 1
+                parts.append("Hash'ler SEG ve EDR blok listesine IOC olarak eklenmeli"
+                             + (" (VirusTotal'da tespit oranına bakılabilir)." if r.get("_vt")
+                                else "."))
+            if cves or "exploit" in cat or "vulnerab" in cat:
+                st["exploit"] += 1
+                parts.append("Exploit içeriyor" + (f' ({", ".join(cves)})' if cves else "")
+                             + " → istemci yazılımı yamalanmalı; SEG'in exploit / sandbox "
+                               "korumaları kontrol edilmeli.")
+            if "phish" in cat or "credential" in cat:
+                st["phish"] += 1
+                parts.append("Kimlik avı içerikli e-posta → SEG'de URL rewrite / tıklama anında "
+                             "analiz açık olmalı; gönderen doğrulaması (SPF / DKIM / DMARC) "
+                             "kontrol edilmeli.")
+            if "spoof" in cat or "impersonat" in cat:
+                parts.append("Sahte gönderen → SPF / DKIM / DMARC politikaları (p=reject) ve "
+                             "iç domain'i taklit eden dış e-postalar için kural kontrol edilmeli.")
+            parts.append("Politika doğruysa SEG üreticisine case açılıp tespit güncellemesi "
+                         "talep edilmeli.")
+            advice = "\n".join(parts)
+            for _, g in groups:
+                by_group[g] += 1
+        recs.append({**_base_rec(r), "Kategori": r.get("_category", ""),
+                     "Ek Tipi": "\n".join(g for _, g in groups),
+                     "Uyarı": "\n".join(warns),
+                     "Ek / Dosya Adı": _file_col(files, "name"),
+                     "Konu": meta.get("subject", ""), "Gönderen": meta.get("sender", ""),
+                     "SHA256": _file_col(files, "sha256"), "MD5": _file_col(files, "md5"),
+                     "SHA1": _file_col(files, "sha1"), "CVE": "\n".join(cves),
+                     "MITRE Teknik": r.get("actionMitreTechnique", ""),
+                     "Açıklama": r.get("actionDescription", ""),
+                     "Öneri": advice,
+                     "_rank": groups[0][0] if groups else len(MAIL_GROUPS) + 1})
+    has = lambda h: any(x.get(h) for x in recs)                       # noqa: E731
+    headers = (["Sonuç", "Threat ID", "Threat", "Severity", "Action ID", "Aksiyon",
+                "Kategori", "Ek Tipi"] + (["Uyarı"] if has("Uyarı") else []) +
+               ["Ek / Dosya Adı"] + [h for h in ("Konu", "Gönderen") if has(h)] +
+               ["SHA256", "MD5", "SHA1", "CVE", "MITRE Teknik", "Protokol Sonuçları",
+                "Öneri", "Açıklama", "VirusTotal", "Başlangıç (UTC)"])
+    recs.sort(key=lambda x: (RESULT_ORDER.get(x["Sonuç"], 2), x["_rank"], str(x["Threat"]),
+                             str(x["Aksiyon"])))
+    summary = [("Not Blocked e-posta", st["nb"]),
+               ("Exploit içeren (Not Blocked)", st["exploit"]),
+               ("Kimlik avı (Not Blocked)", st["phish"]),
+               ("Hash'i olan ek → IOC olarak eklenmeli", st["ioc"])]
+    if by_group:
+        summary.append(("Geçen ek tipleri", None))
+        summary += [(f"  {g}", n) for g, n in by_group.most_common()]
+    return {"title": MODULE_TITLES[EMAIL_ID], "heading": "E-MAIL INFILTRATION",
+            "headers": headers, "link": "VirusTotal", "recs": recs,
+            "wrap": {"Threat", "Aksiyon", "Ek Tipi", "Uyarı", "Ek / Dosya Adı", "Konu", "SHA256",
+                     "MD5", "SHA1", "CVE", "Protokol Sonuçları", "Öneri", "Açıklama"},
+            "stats": {"nb": st["nb"]}, "summary": summary}
+
+
+# Data Exfiltration: protokole gore oneri
+EXFIL_HINTS = {
+    "DNS": "DNS üzerinden veri çıktı → DNS tünelleme tespiti açılmalı; istemciler yalnızca "
+           "iç DNS sunucusunu kullanabilmeli (dışarıya 53 kapalı).",
+    "ICMP": "ICMP üzerinden veri çıktı → dışarıya ICMP kısıtlanmalı ya da payload boyutu "
+            "denetlenmeli.",
+    "HTTP": "HTTP üzerinden veri çıktı → proxy / NGFW'de DLP içerik denetimi açık olmalı.",
+    "HTTPS": "HTTPS üzerinden veri çıktı → SSL inspection olmadan DLP içeriği göremez; "
+             "SSL inspection + DLP kontrol edilmeli.",
+    "FTP": "FTP üzerinden veri çıktı → dışarıya FTP gerekmiyorsa engellenmeli.",
+    "SFTP": "SFTP / SSH üzerinden veri çıktı → dışarıya SSH yalnızca izinli hedeflere açık "
+            "olmalı.",
+    "SSH": "SSH üzerinden veri çıktı → dışarıya SSH yalnızca izinli hedeflere açık olmalı.",
+    "SMTP": "SMTP üzerinden veri çıktı → dışarıya doğrudan SMTP yalnızca mail sunucularına "
+            "açık olmalı.",
+    "SMB": "SMB üzerinden veri çıktı → dışarıya 445/139 kapalı olmalı.",
+    "TELNET": "Telnet üzerinden veri çıktı → dışarıya Telnet kapatılmalı.",
+}
+
+
+def exfil_records(rows):
+    """Data Exfiltration: hassas veri ornegi farkli protokollerle disariya gonderilir."""
+    recs, st, by_proto = [], collections.Counter(), collections.Counter()
+    for r in rows:
+        if module_id(r) != EXFIL_ID or not executed(r):
+            continue
+        prot = r.get("_protocols") or []
+        files = r.get("_files") or []
         if r["actionPreventionResult"] == "Blocked":
             advice = "Engellendi."
         else:
-            nb += 1
-            parts = ["E-posta güvenlik geçidinden (SEG) geçti → AV / sandbox politikası "
-                     "kontrol edilmeli."]
-            if exts:
-                parts.append(f'Ek tipi ({", ".join(exts)}) iş ihtiyacı yoksa SEG\'de '
-                             f'engellenmeli.')
-            if files:
-                parts.append("Hash'ler SEG / EDR blok listesine IOC olarak eklenmeli.")
-            if cves or "exploit" in (r.get("_category") or "").lower():
-                parts.append("Exploit içeriyor" + (f' ({", ".join(cves)})' if cves else "")
-                             + " → istemci yaması ve SEG exploit/URL rewrite korumaları "
-                               "kontrol edilmeli.")
-            parts.append("Gerekirse SEG üreticisine case açılıp tespit güncellemesi talep edilmeli.")
-            advice = "\n".join(parts)
+            st["nb"] += 1
+            parts = [DETAIL_ERR_NOTE] if r.get("_detail_error") else []
+            parts.append("Veri dışarı çıkarılabildi → DLP ve çıkış (egress) politikası "
+                         "kontrol edilmeli.")
+            nb = [p for p, v in prot if v == "Not Blocked"]
+            bl = [p for p, v in prot if v == "Blocked"]
+            for p in nb:
+                by_proto[p] += 1
+                hint = EXFIL_HINTS.get(p)
+                if hint:
+                    parts.append(hint)
+            if bl and nb:
+                parts.append(f'{"/".join(bl)} engellendi ama {"/".join(nb)} engellenmedi → '
+                             f'politikalar protokoller arasında tutarlı olmalı.')
+            advice = "\n".join(dict.fromkeys(parts))
         recs.append({**_base_rec(r), "Kategori": r.get("_category", ""),
-                     "Ek / Dosya Adı": _file_col(files, "name"),
-                     "SHA256": _file_col(files, "sha256"), "MD5": _file_col(files, "md5"),
-                     "SHA1": _file_col(files, "sha1"), "CVE": "\n".join(cves),
-                     "Öneri": advice})
+                     "Dosya Adı": _file_col(files, "name"),
+                     "MITRE Teknik": r.get("actionMitreTechnique", ""),
+                     "Açıklama": r.get("actionDescription", ""), "Öneri": advice})
     headers = ["Sonuç", "Threat ID", "Threat", "Severity", "Action ID", "Aksiyon", "Kategori",
-               "Ek / Dosya Adı", "SHA256", "MD5", "SHA1", "CVE", "Protokol Sonuçları",
-               "Öneri", "VirusTotal", "Başlangıç (UTC)"]
-    return {"title": MODULE_TITLES[EMAIL_ID], "heading": "E-MAIL INFILTRATION",
-            "headers": headers, "link": "VirusTotal", "recs": _sorted(recs),
-            "wrap": {"Threat", "Aksiyon", "Ek / Dosya Adı", "SHA256", "MD5", "SHA1", "CVE",
-                     "Protokol Sonuçları", "Öneri"},
-            "stats": {"nb": nb}, "summary": [("Not Blocked aksiyon", nb)]}
+               "Protokol Sonuçları", "Dosya Adı", "MITRE Teknik", "Öneri", "Açıklama",
+               "Başlangıç (UTC)"]
+    summary = [("Not Blocked aksiyon", st["nb"])]
+    if by_proto:
+        summary.append(("Veri çıkan protokoller", None))
+        summary += [(f"  {p or '(belirtilmemiş)'}", n) for p, n in by_proto.most_common()]
+    return {"title": MODULE_TITLES[EXFIL_ID], "heading": "DATA EXFILTRATION",
+            "headers": headers, "link": None, "recs": _sorted(recs),
+            "wrap": {"Threat", "Aksiyon", "Protokol Sonuçları", "Dosya Adı", "Öneri",
+                     "Açıklama"},
+            "stats": {"nb": st["nb"]}, "summary": summary}
+
+
+# --------------------------------------------------------------------------- #
+# Onceki run ile karsilastirma
+# --------------------------------------------------------------------------- #
+CHANGE_ORDER = {"Yeni açık": 0, "Yeni (önceki run'da yoktu / çalışmadı)": 1,
+                "Kapandı": 2, "Bu run'da çalışmadı": 3}
+
+
+def compare_records(rows, prev, label):
+    """prev: light_results() ciktisi. Yalnizca sonucu degisen aksiyonlar listelenir.
+    Ajan degistiyse node_id tutmaz; o zaman eslestirme node'suz yapilir."""
+    def k(r, node=True):
+        return (r["threatId"], r["actionId"], r.get("_node", "") if node else "")
+    cur = {k(r): r for r in rows}
+    use_node = bool(set(cur) & set(prev))
+    if not use_node:
+        cur = {k(r, False): r for r in rows}
+        p2 = {}
+        for (t, a, _), v in prev.items():
+            p2.setdefault((t, a, ""), v)
+        prev = p2
+
+    recs, st = [], collections.Counter()
+    for key in list(cur) + [x for x in prev if x not in cur]:
+        r = cur.get(key)
+        now = r["actionPreventionResult"] if r else "N/A"
+        old, tname, aname = prev.get(key, ("N/A", "", ""))
+        if r:
+            tname, aname = r["threatName"], r["actionName"]
+        ran_now, ran_old = now in RESULT_ORDER, old in RESULT_ORDER
+        if now == "Not Blocked" and old == "Blocked":
+            ch = "Yeni açık"
+        elif now == "Not Blocked" and not ran_old:
+            ch = "Yeni (önceki run'da yoktu / çalışmadı)"
+        elif now == "Blocked" and old == "Not Blocked":
+            ch = "Kapandı"
+        elif not ran_now and ran_old and old == "Not Blocked":
+            ch = "Bu run'da çalışmadı"
+        else:
+            if now == "Not Blocked":
+                st["still"] += 1
+            continue
+        st[ch] += 1
+        recs.append({"Değişim": ch, "Sonuç": now if ran_now else "Çalışmadı",
+                     "Önceki Sonuç": old if ran_old else "Çalışmadı",
+                     "Threat ID": _int(key[0]), "Threat": tname,
+                     "Action ID": _int(key[1]), "Aksiyon": aname})
+    recs.sort(key=lambda x: (CHANGE_ORDER.get(x["Değişim"], 9), str(x["Threat"]),
+                             str(x["Aksiyon"])))
+    ex_now = sum(1 for r in rows if executed(r))
+    nb_old = sum(1 for v in prev.values() if v[0] == "Not Blocked")
+    b_old = sum(1 for v in prev.values() if v[0] == "Blocked")
+    b_now = sum(1 for r in rows if r["actionPreventionResult"] == "Blocked")
+    rate = lambda b, n: f"{b / n:.1%}" if n else "-"                  # noqa: E731
+    summary = [("Önceki run", label),
+               ("Prevention oranı (önceki → şimdi)",
+                f"{rate(b_old, b_old + nb_old)} → {rate(b_now, ex_now)}"),
+               ("Yeni açık (önce Blocked, şimdi Not Blocked)", st["Yeni açık"]),
+               ("Yeni Not Blocked (önceki run'da yok / çalışmadı)",
+                st["Yeni (önceki run'da yoktu / çalışmadı)"]),
+               ("Kapanan (önce Not Blocked, şimdi Blocked)", st["Kapandı"]),
+               ("Hâlâ açık (iki run'da da Not Blocked)", st["still"])]
+    return {"title": "Karşılaştırma", "heading": "ÖNCEKİ RUN İLE KARŞILAŞTIRMA",
+            "headers": ["Değişim", "Sonuç", "Önceki Sonuç", "Threat ID", "Threat",
+                        "Action ID", "Aksiyon"],
+            "link": None, "recs": recs, "wrap": {"Threat", "Aksiyon"},
+            "stats": {"nb": st["Yeni açık"] + st["Yeni (önceki run'da yoktu / çalışmadı)"],
+                      "closed": st["Kapandı"]},
+            "summary": summary, "always": True}
 
 
 def url_records(rows):
@@ -879,7 +1707,9 @@ def action_records(rows):
             "Sonuç": prev if prev in ("Not Blocked", "Blocked") else "Çalışmadı",
             "Threat ID": _int(r["threatId"]), "Threat": r["threatName"],
             "Severity": r.get("threatSeverity", ""), "Action ID": _int(r["actionId"]),
-            "Aksiyon": r["actionName"], "Açıklama": r.get("actionDescription", ""),
+            "Aksiyon": r["actionName"],
+            "Açıklama": r.get("actionDescription") or
+                        (DETAIL_ERR_NOTE if r.get("_detail_error") else ""),
             "MITRE Taktik": r.get("actionMitreTactic", ""),
             "MITRE Teknik": r.get("actionMitreTechnique", ""),
             "Payload (Komutlar)": "\n".join(f"[{i}] {p}" for i, p in enumerate(procs, 1)),
@@ -1119,6 +1949,7 @@ def write_xlsx(file_recs, act_recs, meta, out, proc_recs=None, password=EXCEL_PA
         ("Simülasyon / Run", meta.get("run", "")),
         ("Agent", meta.get("agent", "")),
         ("Kaynak dosya", meta.get("source", "")),
+    ] + [(k, str(v)) for k, v in meta.get("notes") or []] + [
         (None, None),
         ("AKSİYONLAR", None),
     ]
@@ -1174,13 +2005,16 @@ def write_xlsx(file_recs, act_recs, meta, out, proc_recs=None, password=EXCEL_PA
 # --------------------------------------------------------------------------- #
 def generate_report(rows, hashes, meta, out_xlsx, csv_out=False, delimiter=",",
                     excel_safe=True, password=EXCEL_PASSWORD, sigs=None, devices=None,
-                    devices_selected=True):
-    """Satirlardan Excel (istenirse CSV) raporu yazar ve ozet sayilari dondurur."""
+                    devices_selected=True, sig_note="", compare=None):
+    """Satirlardan Excel (istenirse CSV) raporu yazar ve ozet sayilari dondurur.
+    compare: (light_results(onceki run), etiket) verilirse Karsilastirma sayfasi eklenir."""
     files, skipped = build(rows, hashes)
     frecs, arecs, precs = file_records(files), action_records(rows), process_records(rows)
-    pages = [sig_records(rows, sigs or {}, devices or [], devices_selected, m)
-             for m in SIG_MODULE_IDS] + [email_records(rows), url_records(rows)]
-    pages = [pg for pg in pages if pg["recs"]]
+    pages = ([compare_records(rows, compare[0], compare[1])] if compare else []) + \
+        [sig_records(rows, sigs or {}, devices or [], devices_selected, m, sig_note)
+         for m in SIG_MODULE_IDS] + \
+        [email_records(rows), url_records(rows), exfil_records(rows)]
+    pages = [pg for pg in pages if pg["recs"] or pg.get("always")]
     write_xlsx(frecs, arecs, meta, out_xlsx, precs, password=password, pages=pages)
     if csv_out:
         write_csv(frecs, os.path.splitext(out_xlsx)[0] + ".csv", delimiter, excel_safe)

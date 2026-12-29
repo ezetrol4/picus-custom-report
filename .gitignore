@@ -4,6 +4,12 @@
 # calisirken olusanlar
 picus_ayarlar.json
 picus_imza_onbellek.json
+picus_hata_kaydi.json
+
+# kuruma ozel sertifikalar
+*.pem
+*.crt
+*.cer
 *_api_audit.json
 
 # rapor / musteri verisi
@@ -12,4 +18,9 @@ picus_imza_onbellek.json
 
 # ortam
 __pycache__/
+.venv/
+.build-venv/
+build/
+dist/
+*.spec
 .vscode/
