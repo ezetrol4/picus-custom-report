@@ -1,0 +1,13 @@
+# Değişiklikler
+
+## 1.0.0 (2026-12-29)
+
+İlk sürüm.
+
+- Simülasyonun son tamamlanan run'ından Excel raporu, önceki run'la karşılaştırma
+- Network ve Web modüllerinde Picus'un önerdiği vendor imzaları
+- E-mail, URL Filtering ve Data Exfiltration sayfaları, EDR'a verilecek dosya listesi
+- Kurumsal SSL inspection için Windows sertifika deposu desteği
+- Python gerektirmeyen `PicusRapor.exe`
+
+Exe imzasızdır, Windows SmartScreen uyarı verebilir. Dosyayı `SHA256SUMS.txt` ile doğrulayabilirsiniz.

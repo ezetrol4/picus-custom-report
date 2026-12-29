@@ -1,100 +1,81 @@
 # Picus Custom Report
 
+[Türkçe](README.tr.md)
+
 [![Test](https://github.com/ezetrol4/picus-custom-report/actions/workflows/test.yml/badge.svg)](https://github.com/ezetrol4/picus-custom-report/actions/workflows/test.yml)
 
-Picus simülasyon sonuçlarından, ekiplerin doğrudan kullanabileceği bir Excel raporu üretir.
-Picus API'de yalnızca okuma yapar; simülasyon başlatmaz, ayar değiştirmez.
+Turns Picus simulation results into an Excel report that security teams can act on.
+It only reads from the Picus API; it never starts simulations or changes settings.
+The interface and the report are in Turkish.
 
-## Raporda ne var?
+This is an independent project, not an official Picus Security product.
 
-| Sayfa | İçerik |
+## What's in the report?
+
+| Sheet | Content |
 |---|---|
-| Özet | Genel sayılar, prevention oranı, uyarılar |
-| Execution Details | Endpoint aksiyonlarının komutları ve çıktıları |
-| Karşılaştırma | Önceki tamamlanan run'a göre açılan ve kapanan açıklar |
-| Network Infiltration, Web Application | Sonuçlar, Picus'un önerdiği vendor imzaları, öneri |
-| E-mail Infiltration | Ek tipi, hash'ler, CVE, öneri |
-| URL Filtering, Data Exfiltration | Geçen URL'ler ve protokoller, öneri |
-| Zararlılar | EDR'a verilecek dosya listesi (Windows'un kendi dosyaları hariç) |
-| Aksiyonlar | Tüm aksiyonlar |
+| Özet | Totals, prevention rate, warnings |
+| Execution Details | Commands and output of endpoint actions |
+| Karşılaştırma | Gaps opened and closed since the previous completed run |
+| Network Infiltration, Web Application | Results, vendor signatures suggested by Picus, advice |
+| E-mail Infiltration | Attachment type, hashes, CVEs, advice |
+| URL Filtering, Data Exfiltration | URLs and protocols that got through, advice |
+| Zararlılar | File list for your EDR (excluding Windows' own files) |
+| Aksiyonlar | All actions |
 
-Komut ve URL'ler rapora çalıştırılamaz halde yazılır (`hxxp://site[.]com`).
+Commands and URLs are defanged (`hxxp://site[.]com`).
 
-![Network Infiltration sayfası](examples/rapor.png)
+![Network Infiltration sheet](examples/rapor.png)
 
-Uydurma veriyle hazırlanmış örnek: [ornek_rapor.xlsx](examples/ornek_rapor.xlsx)
+Sample with made-up data: [ornek_rapor.xlsx](examples/ornek_rapor.xlsx)
 
-## Kurulum
+## Setup
 
-Python 3.9+ gerekir.
+**Without Python:** download `PicusRapor.exe` from
+[Releases](https://github.com/ezetrol4/picus-custom-report/releases/latest). It is unsigned, so
+SmartScreen may warn you.
+
+**With Python 3.9+:**
 
 ```bash
 git clone https://github.com/ezetrol4/picus-custom-report.git
 cd picus-custom-report
 pip install -r requirements.txt
-```
-
-`.env.example` dosyasını `.env` adıyla kopyalayıp Picus panelinde **Generate Token** ile
-ürettiğiniz token'ı ve API adresini yazın. Boş bırakırsanız program açılışta sorar; token'ı
-kaydetmez.
-
-```bash
-python picus_edr_ioc.py --test     # bağlantıyı dener
-```
-
-## Kullanım
-
-```bash
 python picus_edr_ioc.py
 ```
 
-![Ekran](examples/ekran.png)
+Copy `.env.example` to `.env` (next to the exe, if you use it) and fill in the token from
+**Generate Token** in Picus and your API address. If you leave them empty, the program asks on
+startup and does not store the token.
 
-1. Simülasyonu seçin. Son tamamlanan run kullanılır, veriler arka planda hazırlanmaya başlar.
-2. Network ve Web simülasyonlarında ortamınızdaki güvenlik cihazlarını seçin.
-3. **Dökümanı Çıkart**'a basın.
+## Usage
 
-Tüm vendor'lar sorgulanırsa ilk rapor 10-15 dakika sürebilir. İmzalar 7 gün saklanır, sonraki
-raporlar hızlıdır.
+![Main window](examples/ekran.png)
 
-Panelden alınan CSV ile:
+1. Pick a simulation. The last completed run is used.
+2. For Network and Web simulations, pick the security devices you have.
+3. Click **Dökümanı Çıkart** to save the report.
 
-```bash
-python picus_edr_ioc.py export.csv             # API gerekmez
-python picus_edr_ioc.py export.csv --enrich    # hash'leri API'den ekler
-```
+If every vendor is queried, the first report can take 10-15 minutes. Signatures are cached for
+7 days.
 
-Diğer seçenekler için `--help`.
-
-### Exe (Python kurmadan)
-
-`build_exe.bat` Python kurulu olmayan makineler için `dist\PicusRapor.exe` üretir.
-
-## Vendor imzaları nasıl okunmalı?
-
-İmza bilgisi Picus'un öneri veritabanından gelir, cihazınızdaki policy'yi doğrulamaz.
-
-- **İmza adı yazıyorsa:** Picus bu saldırı için imza öneriyor. Cihazda yüklü, aktif ve block
-  modunda olduğunu kontrol edin.
-- **Eşleşme yok:** Picus'ta eşleşen imza yok. Vendor'da da olmadığı anlamına gelmez; önce
-  üreticinin güncel listesine bakın.
-- **Sorgulanamadı:** Bilgi alınamadı, raporu tekrar çıkartın.
-
-## Sorun giderme
-
-| Belirti | Çözüm |
-|---|---|
-| Token geçersiz | Panelden yeni token üretin |
-| SSL hatası | Kurumun kök sertifikasını (`.pem` / `.crt` / `.cer`) program klasörüne koyun |
-| Tamamlanmış run yok | Simülasyonun bitmesini bekleyin; yarım run'dan rapor çıkmaz |
-| İmza ya da detay alınamadı | Birkaç dakika sonra tekrar deneyin; ayrıntı `picus_hata_kaydi.json` dosyasında |
-
-## Test
+From a CSV exported from Picus:
 
 ```bash
-python -m unittest
+python picus_edr_ioc.py export.csv             # no API needed
+python picus_edr_ioc.py export.csv --enrich    # adds hashes from the API
 ```
 
-## Lisans
+## Reading vendor signatures
+
+Signatures come from Picus' suggestions. They do not verify the policy on your device.
+
+- **A signature name:** Picus suggests it for this attack. Check that it is installed, active and
+  in block mode.
+- **Eşleşme yok (no match):** Picus has no matching signature. The vendor may still have one, so
+  check their current list first.
+- **Sorgulanamadı (not queried):** the lookup failed. Export the report again.
+
+## License
 
 [MIT](LICENSE)
