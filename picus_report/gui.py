@@ -17,8 +17,11 @@ from .report import generate_report
 from .signatures import fetch_signatures
 
 TITLE, FONT = "Picus Custom Report", ("Segoe UI", 9)
-NAVY, GREY, BG, PALE = "#1F3864", "#6B7280", "#FFFFFF", "#F3F4F6"
-GREEN, AMBER, RED = "#15803D", "#B45309", "#B91C1C"
+# İznik çinisi renkleri
+COBALT, TURQUOISE, CORAL = "#1B3F8B", "#1FA3A8", "#C8412B"
+GREEN, AMBER, GREY = "#2F7D5B", "#B45309", "#5B6475"
+BG, PALE, LINE = "#FBFAF5", "#EEF3F7", "#C9D3E3"
+BORDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nicea.png")
 STATUS = {"COMPLETED": "Tamamlandı", "RUNNING": "Çalışıyor", "STOPPED": "Durduruldu",
           "NOT STARTED": "Başlamadı", "SCHEDULED": "Zamanlandı",
           "WAITING FOR THE FIRST RUN": "İlk run bekleniyor"}
@@ -49,28 +52,43 @@ class App:
         root.title(TITLE)
         root.configure(bg=BG)
         scale = root.winfo_fpixels("1i") / 96        # Windows ekran ölçeği
-        w, h = int(600 * scale), int(450 * scale)
+        w, h = int(600 * scale), int(540 * scale)
         root.geometry(f"{w}x{h}+{(root.winfo_screenwidth() - w) // 2}"
                       f"+{(root.winfo_screenheight() - h) // 3}")
         root.minsize(w, h)
         style = ttk.Style(root)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
+        style.theme_use("clam")
+        style.configure(".", background=BG, bordercolor=LINE, lightcolor=BG, darkcolor=BG)
         style.configure("TFrame", background=BG)
         style.configure("TLabel", background=BG, foreground=GREY, font=FONT)
-        style.configure("Head.TLabel", foreground=NAVY, font=(*FONT, "bold"))
+        style.configure("Head.TLabel", foreground=COBALT, font=(*FONT, "bold"))
+        style.configure("TCheckbutton", font=FONT)
+        style.configure("TCombobox", arrowcolor=COBALT, padding=5)
+        style.map("TCombobox", fieldbackground=[("disabled", PALE), ("readonly", "white")],
+                  selectbackground=[("readonly", "white")], selectforeground=[("readonly", "black")],
+                  bordercolor=[("focus", TURQUOISE)])
+        style.configure("TButton", background="white", foreground=COBALT, font=FONT, padding=5)
+        style.map("TButton", background=[("active", PALE)], bordercolor=[("active", TURQUOISE)])
+        style.configure("TProgressbar", background=TURQUOISE, troughcolor=PALE, thickness=8)
 
-        header = tk.Frame(root, bg=NAVY, padx=28, pady=14)
+        header = tk.Frame(root, bg=COBALT, padx=28, pady=14)
         header.pack(fill="x")
-        tk.Label(header, text=TITLE, bg=NAVY, fg=BG, font=("Segoe UI", 15, "bold")).pack(anchor="w")
-        tk.Label(header, text="Simülasyon sonuçlarından Excel raporu", bg=NAVY, fg="#C7D2E5",
+        tk.Label(header, text=TITLE, bg=COBALT, fg=BG, font=("Segoe UI", 15, "bold")).pack(
+            anchor="w")
+        tk.Label(header, text="Simülasyon sonuçlarından Excel raporu", bg=COBALT, fg="#CFE6EA",
                  font=FONT).pack(anchor="w")
+        self.tile = tk.PhotoImage(file=BORDER, master=root)
+        band = tk.Canvas(root, height=self.tile.height(), highlightthickness=0)
+        band.pack(fill="x")
+        for x in range(0, root.winfo_screenwidth(), self.tile.width()):
+            band.create_image(x, 0, image=self.tile, anchor="nw")
 
         footer = tk.Frame(root, bg=PALE, padx=28, pady=6)
         footer.pack(side="bottom", fill="x")
         self.connection = tk.Label(footer, bg=PALE, font=FONT)
         self.connection.pack(side="left")
-        tk.Label(footer, text=f"v{__version__}", bg=PALE, fg=GREY, font=FONT).pack(side="right")
+        tk.Label(footer, text=f"Nicea  ·  v{__version__}", bg=PALE, fg=COBALT, font=FONT).pack(
+            side="right")
 
         box = ttk.Frame(root, padding=(28, 20))
         box.pack(fill="both", expand=True)
@@ -84,8 +102,8 @@ class App:
         self.device_btn = ttk.Button(self.device_frame, command=self.pick_devices)
         self.device_btn.pack(fill="x", pady=(4, 14), ipady=2)
 
-        self.button = tk.Button(box, relief="flat", fg=BG, disabledforeground="#9CA3AF",
-                                activebackground="#2F5597", activeforeground=BG, cursor="hand2",
+        self.button = tk.Button(box, relief="flat", fg=BG, disabledforeground=GREY,
+                                activebackground=TURQUOISE, activeforeground=BG, cursor="hand2",
                                 font=("Segoe UI", 10, "bold"), pady=7, borderwidth=0)
         self.button.pack(fill="x")
         self._set_button(EXPORT, self.export, False)
@@ -97,7 +115,7 @@ class App:
         self.preload_label.pack(anchor="w", pady=(4, 0))
 
     def _set_button(self, text, command, enabled):
-        self.button.config(text=text, command=command, bg=NAVY if enabled else "#E5E7EB",
+        self.button.config(text=text, command=command, bg=COBALT if enabled else LINE,
                            state="normal" if enabled else "disabled")
 
     def _set_connection(self, text, color):
@@ -144,7 +162,7 @@ class App:
             if base:
                 write_json(SETTINGS, {**settings, "api_url": base})
         if not (token and base):
-            self._set_connection("Bağlı değil", RED)
+            self._set_connection("Bağlı değil", CORAL)
             self.combo.set("")
             self._say("Token ya da API adresi girilmedi. Pencereyi kapatıp tekrar açın.")
             return
@@ -195,7 +213,7 @@ class App:
 
     def _load_failed(self, e):
         self._stop_bar()
-        self._set_connection("Bağlı değil", RED)
+        self._set_connection("Bağlı değil", CORAL)
         self.combo.set("")
         self._say("")
         if isinstance(e, PicusError) and e.status in (401, 403, 422):

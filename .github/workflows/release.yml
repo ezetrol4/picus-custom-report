@@ -24,7 +24,9 @@ jobs:
           $p = Start-Process dist\PicusRapor.exe -PassThru
           Start-Sleep 15
           if ($p.HasExited) { throw "Exe kapandı: $($p.ExitCode)" }
-          Get-Process PicusRapor | Stop-Process -Force
+          $app = Get-Process PicusRapor
+          if ($app.MainWindowTitle -match "exception") { throw "Exe açılışta hata verdi" }
+          $app | Stop-Process -Force
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}

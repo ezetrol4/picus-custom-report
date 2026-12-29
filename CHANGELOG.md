@@ -1,5 +1,9 @@
 # Değişiklikler
 
+## 1.2.0 (2026-12-29)
+
+- İznik çinisi ve Balkan kilimi desenli yeni görünüm: Nicea
+
 ## 1.1.0 (2026-12-29)
 
 - Yenilenen ekran: bağlantı göstergesi ve sürüm bilgisi
