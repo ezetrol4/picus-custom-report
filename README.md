@@ -60,7 +60,8 @@ PICUS_BASE_URL=<Picus API adresi>
 **c) Koda yazma** — `picus_edr_ioc.py` dosyasının başındaki **AYARLAR** bloğunda
 `PICUS_API_TOKEN` ve `PICUS_API_URL` değerlerini doldurun.
 
-> `.env` ve token içeren dosyaları kimseyle paylaşmayın, depoya eklemeyin (`.gitignore` bunu engeller).
+> `.env` dosyasını `.gitignore` depo dışında tutar. **Koda yazılan token'ı korumaz:** (c) yolunu kullandıysanız
+> commit'ten önce `PICUS_API_TOKEN` ve `PICUS_API_URL` değerlerini boşaltın. Token içeren dosyaları paylaşmayın.
 
 Bağlantıyı test etmek için:
 ```bash
