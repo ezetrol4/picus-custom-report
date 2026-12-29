@@ -41,8 +41,10 @@ SIGNATURE = {"id": 1, "signature_id": "900", "name": "Loader"}
 
 
 class FakeClient:
-    def __init__(self, runs=RUNS):
-        self.runs = runs
+    def __init__(self, runs=RUNS, threats=THREATS, names=None, signatures=None, previous=None):
+        self.runs, self.threats, self.names = runs, threats, names or {}
+        self.signatures = signatures or {(1, 11): SIGNATURE}
+        self.previous = previous or {}     # {aksiyon: önceki run'daki sonuç}
 
     def get(self, path, **params):
         if path == "/v1/simulations":
@@ -55,14 +57,18 @@ class FakeClient:
             return {"devices": [{"id": 1, "device_name": "Vendor A"},
                                 {"id": 2, "device_name": "Vendor B"}]}
         if path.endswith("/signatures"):
-            return [SIGNATURE] if "/1/" in path and "11" in params["action_ids"].split(",") else []
+            dev, ids = int(path.split("/")[4]), map(int, params["action_ids"].split(","))
+            return [self.signatures[dev, a] for a in ids if (dev, a) in self.signatures]
         if path.endswith("/threats"):
+            old = self.previous if "/run/100/" in path else {}
             return self.page([{"threat_id": t, "threat_display_id": t + 900,
-                               "threat_name": f"Threat {t}", "severity": "High",
-                               "objectives": [{"actions": [a for a, _ in acts]}]}
-                              for t, acts in THREATS.items()], "threats", params)
+                               "threat_name": self.names.get(t, f"Threat {t}"), "severity": "High",
+                               "objectives": [{"actions": [
+                                   {**a, "prevention": old.get(a["action_id"], a["prevention"])}
+                                   for a, _ in acts]}]}
+                              for t, acts in self.threats.items()], "threats", params)
         threat = int(re.search(r"/threats/(\d+)/actions$", path).group(1))
-        return self.page([d for _, d in THREATS[threat]], "actions", params)
+        return self.page([d for _, d in self.threats[threat]], "actions", params)
 
     @staticmethod
     def page(items, key, params):
