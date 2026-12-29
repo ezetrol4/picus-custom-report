@@ -18,6 +18,10 @@ Picus API'de yalnızca okuma yapar; simülasyon başlatmaz, ayar değiştirmez.
 
 Komut ve URL'ler rapora çalıştırılamaz halde yazılır (`hxxp://site[.]com`).
 
+![Network Infiltration sayfası](examples/rapor.png)
+
+Uydurma veriyle hazırlanmış örnek: [ornek_rapor.xlsx](examples/ornek_rapor.xlsx)
+
 ## Kurulum
 
 Python 3.9+ gerekir.
@@ -41,6 +45,8 @@ python picus_edr_ioc.py --test     # bağlantıyı dener
 ```bash
 python picus_edr_ioc.py
 ```
+
+![Ekran](examples/ekran.png)
 
 1. Simülasyonu seçin. Son tamamlanan run kullanılır, veriler arka planda hazırlanmaya başlar.
 2. Network ve Web simülasyonlarında ortamınızdaki güvenlik cihazlarını seçin.
@@ -86,3 +92,7 @@ Diğer seçenekler için `--help`.
 ```bash
 python -m unittest
 ```
+
+## Lisans
+
+[MIT](LICENSE)
