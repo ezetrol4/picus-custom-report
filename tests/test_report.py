@@ -1,10 +1,12 @@
+import contextlib
+import io
 import os
 import tempfile
 import unittest
 
 from openpyxl import load_workbook
 
-from picus_report import api
+from picus_report import api, cli
 from picus_report.comparison import compare_records
 from picus_report.excel import defang
 from picus_report.ioc import extract_files, file_records
@@ -94,6 +96,29 @@ class Files(unittest.TestCase):
     def test_defang(self):
         self.assertEqual(defang("http://a.example.com"), "hxxp://a[.]example[.]com")
         self.assertEqual(defang("Get-Item x::y"), "Get[-]Item x[::]y")
+
+
+class Enrich(unittest.TestCase):
+    def test_both_link_formats(self):
+        class Client:
+            def get(self, path, **params):
+                self.path = path
+                return {"file_name": "a.exe", "md5": "0" * 32}
+
+        tail = "run/20/threat/30/display/40/action/50/node/60/tab/endpoint-execution-details"
+        for link in (f"/simulation/10/{tail}", f"/scv/redirect/simulation/10/overview/{tail}"):
+            client, r = Client(), {**row("40", "50", "60", "Blocked"),
+                                   "actionPayloadOutputTabLink": "https://x" + link}
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.add_hashes(client, [r], "executed"), [])
+            self.assertEqual(client.path, "/v1/simulations/10/run/20/threats/30/actions/50")
+            self.assertEqual(r["_hashes"][0]["name"], "a.exe")
+
+    def test_missing_link_is_reported(self):
+        r = {**row("40", "50", "60", "Blocked"), "actionPayloadOutputTabLink": ""}
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            cli.add_hashes(None, [r], "executed")
+        self.assertIn("1 aksiyonda Picus linki yok", err.getvalue())
 
 
 class Report(unittest.TestCase):

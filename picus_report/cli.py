@@ -44,11 +44,18 @@ def connect(args):
 
 def add_hashes(client, rows, scope):
     """Satırlara API'deki hash'leri ekler, hataları döndürür."""
-    by_link = {}
+    by_link, no_link = {}, 0
     for r in rows:
+        if scope != "all" and not executed(r):
+            continue
         m = LINK_RE.search(r["actionPayloadOutputTabLink"])
-        if m and (scope == "all" or executed(r)):
+        if m:
             by_link.setdefault(m.groups(), []).append(r)
+        else:
+            no_link += 1
+    if no_link:
+        print(f"Uyarı: {no_link} aksiyonda Picus linki yok, hash'leri alınamaz. Bu CSV yerine "
+              "ekrandan rapor alın.", file=sys.stderr)
 
     errors, id_order = [], [2, 3]          # linkteki internal / display id'den hangisi çalışırsa
     for i, (key, group) in enumerate(by_link.items(), 1):

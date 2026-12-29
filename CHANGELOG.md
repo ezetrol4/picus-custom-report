@@ -1,5 +1,10 @@
 # Değişiklikler
 
+## Yayınlanmadı
+
+- CSV modunda `--enrich` yeni Picus link biçimini tanımıyor, hash'leri almadan geçiyordu
+- Linki olmayan aksiyonlar için uyarı
+
 ## 1.2.1 (2026-12-29)
 
 - Nicea görünümü sadeleşti: gradyen başlık, silik çini motifi

@@ -42,7 +42,7 @@ SUSPICIOUS_DIR = re.compile(
     r"%allusersprofile%|\\users\\public\\|%public%|\\prefetch\\|\\downloads\\|\\desktop\\|^\.\\",
     re.I)
 
-LINK_RE = re.compile(r"/simulation/(\d+)/run/(\d+)/threat/(\d+)/display/(\d+)"
+LINK_RE = re.compile(r"/simulation/(\d+)/(?:overview/)?run/(\d+)/threat/(\d+)/display/(\d+)"
                      r"/action/(\d+)/node/(\d+)/tab/")
 TOKEN_RE = re.compile(r"""[\s'"`;,|<>()=]+""")
 PROCESS_RE = re.compile(r"Process \d+:\s*")
