@@ -1,6 +1,6 @@
 # Değişiklikler
 
-## Yayınlanmadı
+## 1.2.2 (2026-12-29)
 
 - CSV modunda `--enrich` yeni Picus link biçimini tanımıyor, hash'leri almadan geçiyordu
 - Linki olmayan aksiyonlar için uyarı
