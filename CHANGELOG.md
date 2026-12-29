@@ -1,5 +1,10 @@
 # Değişiklikler
 
+## 1.1.0 (2026-12-29)
+
+- Yenilenen ekran: bağlantı göstergesi ve sürüm bilgisi
+- Özette, vendor'a göre hem imzası olan hem olmayan aksiyonlar ayrıca gösteriliyor
+
 ## 1.0.0 (2026-12-29)
 
 İlk sürüm.

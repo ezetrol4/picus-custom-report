@@ -122,6 +122,7 @@ def signature_page(rows, module, sigs, devices, selected, note=""):
                 else "."))
         count["nosig"] += no_match
         count["sig_nb"] += bool(found)
+        count["both"] += no_match and bool(found)
         count["unknown"] += _is_open(r) and bool(unknown or not devices)
         recs.append({**base_record(r), "Öneri": _advice(r, parts), "_order": not no_match,
                      **{f"{name} İmzası": cells.get(name, "ENGELLENDİ") for _, name in shown}})
@@ -133,6 +134,7 @@ def signature_page(rows, module, sigs, devices, selected, note=""):
                "Kaynak" if module == WEB else "VirusTotal", "Başlangıç (UTC)"]
     summary = [("Picus'ta eşleşen imza yok", count["nosig"]),
                ("İmza öneriliyor ama engellenmedi", count["sig_nb"]),
+               ("  İki satırda da sayılan (vendor'a göre değişiyor)", count["both"]),
                ("Seçili cihazlar" if selected else "İmza önerilen vendor'lar",
                 ", ".join(name for _, name in shown) or "-")]
     if not devices:

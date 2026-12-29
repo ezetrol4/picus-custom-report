@@ -8,7 +8,7 @@ from picus_report import api
 from picus_report.comparison import compare_records
 from picus_report.excel import defang
 from picus_report.ioc import extract_files, file_records
-from picus_report.recommendations import NO_MATCH, attachment
+from picus_report.recommendations import NO_MATCH, attachment, signature_page
 from picus_report.report import generate_report
 from picus_report.signatures import fetch_signatures
 
@@ -61,6 +61,21 @@ class Comparison(unittest.TestCase):
         self.assertEqual(summary["Prevention oranı (önceki → şimdi)"], "50.0% → 50.0%")
 
 
+    def test_only_some_nodes_changed(self):
+        # a iki run'da da var, b gitti, c geldi: b ile c birbiriyle karşılaştırılmaz
+        changes, summary = self.changes(
+            [row("1", "1", "a", "Blocked"), row("1", "1", "c", "Not Blocked")],
+            {("1", "1", "a"): "Not Blocked", ("1", "1", "b"): "Blocked"})
+        self.assertEqual(changes, ["Yeni (önceki run'da yoktu / çalışmadı)", "Kapandı"])
+        self.assertEqual(summary["Yeni açık (önce Blocked, şimdi Not Blocked)"], 0)
+
+    def test_open_gap_on_removed_node(self):
+        changes, _ = self.changes(
+            [row("1", "1", "a", "Blocked"), row("1", "1", "c", "Blocked")],
+            {("1", "1", "a"): "Blocked", ("1", "1", "b"): "Not Blocked"})
+        self.assertEqual(changes, ["Bu run'da çalışmadı"])
+
+
 class Files(unittest.TestCase):
     def test_extract(self):
         names = [n for _, n in extract_files(r'cmd.exe /c "C:\a\x.ps1" *.exe .exe 1.2')]
@@ -110,6 +125,10 @@ class Report(unittest.TestCase):
                          ["900 - Loader", "ENGELLENDİ"])
         self.assertEqual(column("Network Infiltration", "Vendor B İmzası"),
                          [NO_MATCH, "ENGELLENDİ"])
+        network = signature_page(rows, api.NETWORK, sigs, devices, True)
+        self.assertEqual((network["stats"]["nosig"], network["stats"]["sig_nb"]), (1, 1))
+        self.assertEqual(
+            dict(network["summary"])["  İki satırda da sayılan (vendor'a göre değişiyor)"], 1)
         self.assertEqual(column("URL Filtering", "URL"), ["hxxp://kotu[.]example[.]com/x"])
 
 

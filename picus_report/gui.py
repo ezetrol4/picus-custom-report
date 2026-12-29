@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from types import SimpleNamespace
 
-from . import api
+from . import __version__, api
 from .client import SSL_HELP, PicusClient, PicusError, is_ssl_error
 from .config import (ERROR_LOG, HERE, SETTINGS, SIG_CACHE, clean_token, env, read_json,
                      write_json)
@@ -16,12 +16,14 @@ from .power import keep_awake
 from .report import generate_report
 from .signatures import fetch_signatures
 
-NAVY, GREY, BG = "#1F3864", "#6B7280", "#FFFFFF"
+TITLE, FONT = "Picus Custom Report", ("Segoe UI", 9)
+NAVY, GREY, BG, PALE = "#1F3864", "#6B7280", "#FFFFFF", "#F3F4F6"
+GREEN, AMBER, RED = "#15803D", "#B45309", "#B91C1C"
 STATUS = {"COMPLETED": "Tamamlandı", "RUNNING": "Çalışıyor", "STOPPED": "Durduruldu",
           "NOT STARTED": "Başlamadı", "SCHEDULED": "Zamanlandı",
           "WAITING FOR THE FIRST RUN": "İlk run bekleniyor"}
 MAX_RPS = 5.0
-EXPORT = "Dökümanı Çıkart"
+EXPORT = "Rapor Oluştur"
 
 
 def duration(sec):
@@ -44,45 +46,62 @@ class App:
 
     def _build(self):
         root = self.root
-        root.title("Picus")
+        root.title(TITLE)
         root.configure(bg=BG)
-        w, h = 640, 500
+        scale = root.winfo_fpixels("1i") / 96        # Windows ekran ölçeği
+        w, h = int(600 * scale), int(450 * scale)
         root.geometry(f"{w}x{h}+{(root.winfo_screenwidth() - w) // 2}"
                       f"+{(root.winfo_screenheight() - h) // 3}")
-        root.minsize(520, 360)
+        root.minsize(w, h)
         style = ttk.Style(root)
         if "vista" in style.theme_names():
             style.theme_use("vista")
         style.configure("TFrame", background=BG)
-        style.configure("TLabel", background=BG, foreground=GREY)
-        style.configure("Head.TLabel", foreground=NAVY, font=("Segoe UI", 9, "bold"))
-        style.configure("Go.TButton", font=("Segoe UI", 11, "bold"), padding=(18, 8))
+        style.configure("TLabel", background=BG, foreground=GREY, font=FONT)
+        style.configure("Head.TLabel", foreground=NAVY, font=(*FONT, "bold"))
 
-        box = ttk.Frame(root)
-        box.place(relx=0.5, rely=0.47, anchor="center")
-        ttk.Label(box, text="Picus", font=("Segoe UI", 44, "bold"),
-                  foreground=NAVY).pack(pady=(0, 26))
+        header = tk.Frame(root, bg=NAVY, padx=28, pady=14)
+        header.pack(fill="x")
+        tk.Label(header, text=TITLE, bg=NAVY, fg=BG, font=("Segoe UI", 15, "bold")).pack(anchor="w")
+        tk.Label(header, text="Simülasyon sonuçlarından Excel raporu", bg=NAVY, fg="#C7D2E5",
+                 font=FONT).pack(anchor="w")
+
+        footer = tk.Frame(root, bg=PALE, padx=28, pady=6)
+        footer.pack(side="bottom", fill="x")
+        self.connection = tk.Label(footer, bg=PALE, font=FONT)
+        self.connection.pack(side="left")
+        tk.Label(footer, text=f"v{__version__}", bg=PALE, fg=GREY, font=FONT).pack(side="right")
+
+        box = ttk.Frame(root, padding=(28, 20))
+        box.pack(fill="both", expand=True)
         ttk.Label(box, text="Simülasyon", style="Head.TLabel").pack(anchor="w")
-        self.combo = ttk.Combobox(box, state="disabled", width=62, font=("Segoe UI", 10))
-        self.combo.set("Simülasyonlar yükleniyor...")
-        self.combo.pack(pady=(2, 18), ipady=3)
+        self.combo = ttk.Combobox(box, state="disabled", font=("Segoe UI", 10))
+        self.combo.pack(fill="x", pady=(4, 14), ipady=3)
         self.combo.bind("<<ComboboxSelected>>", lambda e: self._on_select())
 
         self.device_frame = ttk.Frame(box)
-        ttk.Label(self.device_frame, text="Güvenlik cihazları (vendor imzaları)",
-                  style="Head.TLabel").pack(anchor="w")
-        self.device_btn = ttk.Button(self.device_frame, command=self.pick_devices, width=64)
-        self.device_btn.pack(pady=(2, 18), anchor="w")
+        ttk.Label(self.device_frame, text="Güvenlik cihazları", style="Head.TLabel").pack(anchor="w")
+        self.device_btn = ttk.Button(self.device_frame, command=self.pick_devices)
+        self.device_btn.pack(fill="x", pady=(4, 14), ipady=2)
 
-        self.button = ttk.Button(box, text=EXPORT, style="Go.TButton", command=self.export,
-                                 state="disabled")
-        self.button.pack()
-        self.bar = ttk.Progressbar(box, length=420)
-        self.bar.pack(pady=(20, 4))
-        self.status = ttk.Label(box, wraplength=480, justify="center")
-        self.status.pack()
-        self.preload_label = ttk.Label(box, font=("Segoe UI", 8), wraplength=480, justify="center")
-        self.preload_label.pack(pady=(4, 0))
+        self.button = tk.Button(box, relief="flat", fg=BG, disabledforeground="#9CA3AF",
+                                activebackground="#2F5597", activeforeground=BG, cursor="hand2",
+                                font=("Segoe UI", 10, "bold"), pady=7, borderwidth=0)
+        self.button.pack(fill="x")
+        self._set_button(EXPORT, self.export, False)
+        self.bar = ttk.Progressbar(box)
+        self.bar.pack(fill="x", pady=(18, 8))
+        self.status = ttk.Label(box, wraplength=w - 60)
+        self.status.pack(anchor="w")
+        self.preload_label = ttk.Label(box, font=("Segoe UI", 8), wraplength=w - 60)
+        self.preload_label.pack(anchor="w", pady=(4, 0))
+
+    def _set_button(self, text, command, enabled):
+        self.button.config(text=text, command=command, bg=NAVY if enabled else "#E5E7EB",
+                           state="normal" if enabled else "disabled")
+
+    def _set_connection(self, text, color):
+        self.connection.config(text=f"● {text}", fg=color)
 
     # Arka plan işleri sonucu kuyruğa bırakır; ekranı yalnızca _poll günceller.
     def _bg(self, work, done, failed):
@@ -125,11 +144,14 @@ class App:
             if base:
                 write_json(SETTINGS, {**settings, "api_url": base})
         if not (token and base):
-            self.combo.set("Bağlantı yok")
+            self._set_connection("Bağlı değil", RED)
+            self.combo.set("")
             self._say("Token ya da API adresi girilmedi. Pencereyi kapatıp tekrar açın.")
             return
         self.token, self.base = token, base
-        self._say(f"Picus API'ye bağlanılıyor ({base})...")
+        self._set_connection("Bağlanıyor", AMBER)
+        self.combo.set("Simülasyonlar yükleniyor...")
+        self._say("")
         self.bar.config(mode="indeterminate")
         self.bar.start(12)
         self._bg(self._load, self._loaded, self._load_failed)
@@ -157,6 +179,7 @@ class App:
 
     def _loaded(self, result):
         self._stop_bar()
+        self._set_connection("Bağlı", GREEN)
         self.client, self.sims = result
         self._device_label()
         if not self.sims:
@@ -172,7 +195,8 @@ class App:
 
     def _load_failed(self, e):
         self._stop_bar()
-        self.combo.set("Bağlantı yok")
+        self._set_connection("Bağlı değil", RED)
+        self.combo.set("")
         self._say("")
         if isinstance(e, PicusError) and e.status in (401, 403, 422):
             messagebox.showerror("Picus", "Token geçersiz ya da süresi dolmuş.")
@@ -193,7 +217,7 @@ class App:
         return chosen or list(self.devices), bool(chosen)
 
     def _on_select(self):
-        self.button.config(state="normal")
+        self._set_button(EXPORT, self.export, True)
         self.device_frame.pack_forget()
         sid = self._sim_id()
         self._start_preload()
@@ -214,7 +238,7 @@ class App:
         names = sorted(api.MODULE_TITLES.get(i, name or str(i)) for i, name in mods.items())
         self._say("Modül: " + (", ".join(names) or "bilinmiyor (tamamlanmış run yok)"))
         if self.devices and (not mods or set(mods) & {0, *api.SIG_MODULES}):
-            self.device_frame.pack(before=self.button, anchor="w")
+            self.device_frame.pack(before=self.button, fill="x")
 
     def _device_label(self):
         chosen, by_user = self._chosen()
@@ -340,7 +364,7 @@ class App:
             return
         self.busy, self.cancel = True, threading.Event()
         preload = self._stop_preload()
-        self.button.config(text="İptal", command=self._cancel)
+        self._set_button("İptal", self._cancel, True)
         self.combo.config(state="disabled")
         self.device_btn.config(state="disabled")
         self.preload_label.config(text="")
@@ -349,7 +373,7 @@ class App:
 
     def _cancel(self):
         self.cancel.set()
-        self.button.config(state="disabled")
+        self._set_button("İptal", self._cancel, False)
         self._say("İptal ediliyor (devam eden istek bitince duracak)...")
 
     def _show_progress(self, args):
@@ -414,7 +438,7 @@ class App:
 
     def _finish(self, text):
         self.busy = False
-        self.button.config(text=EXPORT, command=self.export, state="normal")
+        self._set_button(EXPORT, self.export, True)
         self.combo.config(state="readonly")
         self._device_label()
         self.bar.config(value=0)

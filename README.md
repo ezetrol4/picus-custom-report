@@ -54,7 +54,7 @@ startup and does not store the token.
 
 1. Pick a simulation. The last completed run is used.
 2. For Network and Web simulations, pick the security devices you have.
-3. Click **Dökümanı Çıkart** to save the report.
+3. Click **Rapor Oluştur** to save the report.
 
 If every vendor is queried, the first report can take 10-15 minutes. Signatures are cached for
 7 days.

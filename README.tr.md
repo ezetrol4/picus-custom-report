@@ -56,7 +56,7 @@ python picus_edr_ioc.py
 
 1. Simülasyonu seçin. Son tamamlanan run kullanılır, veriler arka planda hazırlanmaya başlar.
 2. Network ve Web simülasyonlarında ortamınızdaki güvenlik cihazlarını seçin.
-3. **Dökümanı Çıkart**'a basın.
+3. **Rapor Oluştur**'a basın.
 
 Tüm vendor'lar sorgulanırsa ilk rapor 10-15 dakika sürebilir. İmzalar 7 gün saklanır, sonraki
 raporlar hızlıdır.
