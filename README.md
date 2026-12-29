@@ -132,7 +132,7 @@ süreye göre ilerler. Önceki sürüm yalnız biten grup sayısına bakıyordu 
 aksiyon aralığının bir yerinde kümelenebildiği ve 10-20 sorguluk şaşma işi bir sonraki
 5 dakikalık pencereye kaydırabildiği için tahmin bazen ~5 dk sıçrayabilir.
 
-### Exe (müşteride Python kurmadan)
+### Exe (Python kurmadan)
 ```bat
 build_exe.bat            :: dist\PicusRapor.exe (tek dosya)
 build_exe.bat onedir     :: dist\PicusRapor\ (klasör; AV/EDR tek dosya exe'ye takılırsa)
